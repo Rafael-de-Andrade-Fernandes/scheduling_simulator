@@ -264,21 +264,30 @@ def build_task_rows(shapes, result, rows_by_id, color_by_id):
         add_line(shapes, LEFT, row.top + row.height, tick_x(result.total_ticks), row.top + row.height, COLOR_GRID)
         add_text(shapes, LEFT - 10, row.top + row.height / 2, task_label(task_id), 13, "end", COLOR_TEXT, task_id)
 
-    # Barras: para cada tick e cada CPU, pinta a célula da tarefa que executou
+    # Barras: para cada tick e cada CPU, pinta a célula da tarefa que executou.
+    # Quando a CPU estava com um servidor, a aperiódica atendida aparece na linha dela
+    # e o servidor também aparece na linha dele (server_timeline).
     for tick in range(result.total_ticks):
         for cpu, running in enumerate(result.timeline[tick]):
-            if running is None:
-                continue
-            task_id = running[0]
-            row = rows_by_id[task_id]
-            row_y = row.instance_y(running[1])
-            x = tick_x(tick)
-            hex_color = color_by_id[task_id]
-            add_rect(shapes, x, row_y + BAR_TOP, x + CELL_W, row_y + BAR_BOTTOM,
-                     to_css_color(hex_color), "#000000", task_id)
-            label = f"P{cpu + 1}/I{running[1]}" if row.height > ROW_H else f"P{cpu + 1}"
-            add_text(shapes, x + CELL_W / 2, row_y + (BAR_TOP + BAR_BOTTOM) / 2,
-                     label, 8 if row.height > ROW_H else 11, "middle", text_color_for(hex_color), task_id)
+            if running is not None:
+                add_run_cell(shapes, rows_by_id, color_by_id, tick, cpu, running)
+        for cpu, server in enumerate(result.server_timeline[tick]):
+            if server is not None:
+                add_run_cell(shapes, rows_by_id, color_by_id, tick, cpu, server)
+
+
+# Pinta uma célula de execução (tarefa, instância) no tick e na CPU indicados.
+def add_run_cell(shapes, rows_by_id, color_by_id, tick, cpu, running):
+    task_id = running[0]
+    row = rows_by_id[task_id]
+    row_y = row.instance_y(running[1])
+    x = tick_x(tick)
+    hex_color = color_by_id[task_id]
+    add_rect(shapes, x, row_y + BAR_TOP, x + CELL_W, row_y + BAR_BOTTOM,
+             to_css_color(hex_color), "#000000", task_id)
+    label = f"P{cpu + 1}/I{running[1]}" if row.height > ROW_H else f"P{cpu + 1}"
+    add_text(shapes, x + CELL_W / 2, row_y + (BAR_TOP + BAR_BOTTOM) / 2,
+             label, 8 if row.height > ROW_H else 11, "middle", text_color_for(hex_color), task_id)
 
 
 # Desenha suspensão pontilhada e um marcador do estado atual no limite do relógio.

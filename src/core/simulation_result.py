@@ -43,6 +43,9 @@ class SimulationResult:
         self.total_ticks = 0
         # Cada linha contém somente as CPUs que existiam naquele tick.
         self.timeline = []
+        # Mesmo formato da timeline: o servidor que ocupava cada CPU (a timeline guarda a
+        # aperiódica que ele executou). None = a CPU não estava com um servidor.
+        self.server_timeline = []
         self.events = []
         self.suspended_timeline = []
         self.current_suspended = []

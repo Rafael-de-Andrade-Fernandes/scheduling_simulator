@@ -68,14 +68,17 @@ def make_task_status(result, task_id):
         elif event.kind == "deadline_miss":
             misses += 1
 
+    # Um servidor "executa" quando ocupa a CPU (server_timeline); as demais tarefas, pela timeline.
     executed_ticks = 0
     cpus_used = []
     for tick in range(result.total_ticks):
-        for cpu, running in enumerate(result.timeline[tick]):
-            if running is not None and running[0] == task_id:
-                executed_ticks += 1
-                if (cpu + 1) not in cpus_used:
-                    cpus_used.append(cpu + 1)
+        rows = (result.timeline[tick], result.server_timeline[tick])
+        for row in rows:
+            for cpu, running in enumerate(row):
+                if running is not None and running[0] == task_id:
+                    executed_ticks += 1
+                    if (cpu + 1) not in cpus_used:
+                        cpus_used.append(cpu + 1)
     cpus_used.sort()
 
     status = []

@@ -3,13 +3,14 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 from processor import processor
-from TCB import TCB, NEW, READY, RUNNING, SUSPENDED, FINISHED, REMOVED
+from TCB import TCB, NEW, READY, RUNNING, SUSPENDED, FINISHED, REMOVED, QUEUED, make_instances
 from simulation_result import Event, TaskInfo, SystemEvent
 from choose_task import get_algorithm, normalize_algorithm
-from task_fields import TASK_FIELDS, positive_integer, validate_changes, normalize_task_id
+from task_fields import TASK_FIELDS, PERIODIC, BACKGROUND, positive_integer, validate_changes, normalize_task_id, release_gap, server_type_of
 
-# Estados que o usuário pode escolher na interface (REMOVED só é alcançado removendo a tarefa)
-TASK_STATES = (NEW, READY, RUNNING, SUSPENDED, FINISHED)
+# Estados que o usuário pode escolher na interface (REMOVED só é alcançado removendo a tarefa).
+# QUEUED (fila de aperiódicas) só vale para tarefas aperiódicas e esporádicas.
+TASK_STATES = (NEW, READY, RUNNING, SUSPENDED, FINISHED, QUEUED)
 
 
 # Aplica uma edição numa cópia do estado e devolve a cópia.
@@ -125,7 +126,7 @@ def parse_task_state(task_state):
     for name in TASK_STATES:
         if name.casefold() == text:
             return name
-    raise ValueError("Estado inválido. Escolha Nova, Pronta, Executando, Suspensa ou Finalizada.")
+    raise ValueError("Estado inválido. Escolha Nova, Pronta, Executando, Suspensa, Finalizada ou Na fila.")
 
 
 # Edita a família inteira (todas as instâncias ainda não concluídas) de uma tarefa.
@@ -134,6 +135,17 @@ def edit_task(state, task_id, changes, task_state):
         raise ValueError("A tarefa foi removida. Retroceda a simulação para restaurá-la.")
     task, source = state.current_task(task_id)
     target = parse_task_state(task_state)
+
+    if task.server_type is not None and target is not None and target != source:
+        raise ValueError("O estado de um servidor é controlado pelo próprio servidor (capacidade e fila de "
+                         "aperiódicas) e não pode ser alterado manualmente. Remova o servidor se quiser desligá-lo.")
+    if task.server_type is not None:
+        target = None
+    if target in (READY, RUNNING) and task.kind != PERIODIC:
+        raise ValueError("Tarefas aperiódicas e esporádicas não competem pelas CPUs: esperam na fila de "
+                         "aperiódicas e só um servidor pode executá-las.")
+    if target == QUEUED and task.kind == PERIODIC:
+        raise ValueError("A fila de aperiódicas é só para tarefas aperiódicas e esporádicas.")
 
     values = validate_changes(task, changes)
     check_unique_color(state, values['color'], task_id)
@@ -156,6 +168,8 @@ def edit_task(state, task_id, changes, task_state):
     check_duration(siblings, values["duration"], target)
 
     apply_values(task, siblings, values, changed_fields, arrival_changed)
+    if task.server_type is not None:
+        adjust_server(task, changed_fields)
     info = state.info_of(task_id)
     for key in TASK_FIELDS:
         setattr(info, key, deepcopy(values[key]))
@@ -216,9 +230,25 @@ def apply_values(task, siblings, values, changed_fields, arrival_changed):
         for key in ("color", "duration", "period", "deadline", "events"):
             setattr(other, key, deepcopy(values[key]))
         if other.state == NEW and (arrival_changed or 'period' in changed_fields):
-            other.arrival = values["arrival"] + (other.instance_number - task.instance_number) * values["period"]
+            other.arrival = values["arrival"] + release_gap(values, task.instance_number, other.instance_number)
         other.end_period = other.arrival + other.period
         other.absolute_deadline = other.arrival + other.deadline
+
+
+# Ajusta os campos próprios de um servidor depois de editar suas características.
+#   capacidade (duração): a que resta não passa da nova máxima;
+#   período e prazo: valem a partir da próxima reposição (o período atual não muda);
+#   servidor que ainda não chegou: o primeiro período começa no novo ingresso.
+def adjust_server(server, changed_fields):
+    if server.state == NEW:
+        server.capacity = server.duration
+        server.period_start = server.arrival
+        server.next_replenish = server.arrival
+        server.absolute_deadline = server.arrival + server.deadline
+        return
+    if 'duration' in changed_fields and server.server_type != BACKGROUND:
+        server.capacity = min(server.capacity, server.duration)
+    server.absolute_deadline = server.period_start + server.deadline
 
 
 # Confere se a família pode ir para o estado pedido (Nova ou Executando têm condições).
@@ -255,7 +285,7 @@ def set_family_state(state, siblings, target):
             continue
         move_task(state, task, target, future)
 
-    already_finished = any(task.id == siblings[0].id and task.state == FINISHED for task in state.all_tasks)
+    already_finished = siblings[0].id in state.finished_tasks
     if target == FINISHED and not already_finished:
         # Uma definição cancelada antes do primeiro ingresso continua
         # consultável, sem registrar chegada/término que nunca aconteceram.
@@ -312,15 +342,20 @@ def include_task(state, fields):
 
     defaults = dict(color='000001', arrival=state.tick, duration=1, period=4, deadline=4, events=[])
     defaults.update({key: value for key, value in fields.items() if key in TASK_FIELDS})
-    values = validate_changes(SimpleNamespace(**defaults), {})
+    values = validate_changes(SimpleNamespace(**defaults), {}, is_new=True)
     if values['arrival'] < state.tick:
         raise ValueError("O ingresso de uma nova tarefa não pode estar no passado.")
+    if server_type_of(task_id) is not None and values['period'] <= 0:
+        raise ValueError("Um servidor (BSxx, PSxx, DSxx ou SSxx) é uma tarefa periódica: o período deve ser maior que zero.")
     check_unique_color(state, values['color'], task_id)
 
     task = TCB([str(task_id)] + [str(values[key]) for key in TASK_FIELDS[:-1]] + [repr(values['events'])])
-    state.append_task(task)
     state.result.tasks.append(TaskInfo(task))
     state.result.system_events.append(SystemEvent(state.tick, f"Tarefa {task_id} incluída; ingresso {task.arrival}"))
+    # A tarefa esporádica entra com uma instância para cada instante listado.
+    instances = make_instances(task)
+    for instance in instances:
+        state.append_task(instance)
     return task
 
 
@@ -330,6 +365,9 @@ def remove_task(state, task_id):
         raise ValueError("Selecione uma tarefa existente que ainda não foi removida.")
     cancelled = state.active_instances(task_id)
     for task in cancelled:
+        # Um servidor removido devolve à fila a aperiódica que atendia.
+        if task.serving is not None:
+            state.change_state(task.serving, QUEUED)
         state.change_state(task, REMOVED)
     state.info_of(task_id).removed_tick = state.tick
     state.result.events.append(Event('remove', state.tick, task_id, 0))

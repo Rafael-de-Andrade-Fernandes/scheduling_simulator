@@ -1,30 +1,17 @@
 """Validação segura de campos do arquivo e unicidade das definições."""
-import ast
 import re
-from task_fields import normalize_task_id
+from task_fields import normalize_task_id, parse_events, server_type_of
 
 
-# Valida uma lista de textos por literal seguro, sem executar seus conteúdos.
-def validate_events_field(events_str, line_idx, log):
-    if not events_str:
-        return True
-
+# Valida o campo de eventos (se informado). O formato depende do tipo da tarefa:
+# esporádica (período < 0) usa instantes "0,5,12"; as demais usam uma lista de textos.
+# Devolve True se estiver certo; senão acrescenta um aviso ao log e devolve False.
+def validate_events_field(events_str, period, line_idx, log):
     try:
-        parsed_events = ast.literal_eval(events_str)
-    except (ValueError, SyntaxError):
-        log.append(f"Warning: Line {line_idx} ignored. "
-                   "The events list is poorly formatted (e.g., use ['event1', 'event2']).")
+        parse_events(events_str, period)
+    except ValueError as error:
+        log.append(f"Warning: Line {line_idx} ignored. {error}")
         return False
-
-    if not isinstance(parsed_events, list):
-        log.append(f"Warning: Line {line_idx} ignored. Events must be formatted as a list.")
-        return False
-
-    for item in parsed_events:
-        if not isinstance(item, str):
-            log.append(f"Warning: Line {line_idx} ignored. All events inside the list must be strings.")
-            return False
-
     return True
 
 
@@ -58,10 +45,16 @@ def task_is_valid(task_line, i, log, seen_ids=None, seen_colors=None):
                    "All numeric parameters must be valid integers.")
         return False
 
-    # Regras de limite: id, duration e deadline > 0; arrival e period >= 0
-    if t_duration <= 0 or t_deadline <= 0 or t_arrival < 0 or t_period < 0:
+    # Regras de limite: duration e deadline > 0; arrival >= 0.
+    # O período pode ser > 0 (periódica), 0 (aperiódica) ou < 0 (esporádica).
+    if t_duration <= 0 or t_deadline <= 0 or t_arrival < 0:
         log.append(f"Warning: Line {line_idx} has invalid numeric parameters. "
-                   "duration and deadline must be > 0; arrival and period must be >= 0.")
+                   "duration and deadline must be > 0; arrival must be >= 0.")
+        return False
+
+    # Servidores (BSxx, PSxx, DSxx, SSxx) são tarefas periódicas (item 2 do projeto B).
+    if server_type_of(t_id) is not None and t_period <= 0:
+        log.append(f"Warning: Line {line_idx} ignored. Server {t_id} must have period > 0.")
         return False
 
     # task_validation.py:58-61
@@ -76,18 +69,18 @@ def task_is_valid(task_line, i, log, seen_ids=None, seen_colors=None):
         log.append(f"Warning: Line {line_idx} ignored. Color '{t_color}' is not a valid hex format.")
         return False
 
-    # Aperiódicas serão ignoradas: não reservam uma cor das tarefas simuladas.
-    if seen_colors is not None and t_period > 0:
+    # Cada tarefa precisa de uma cor diferente.
+    if seen_colors is not None:
         normalized_color = t_color.upper()
         if normalized_color in seen_colors:
             log.append(f"Error: Line {line_idx}: color {normalized_color} is already used by another task.")
             return False
         seen_colors.add(normalized_color)
 
-    # 4. Validação do campo opcional de eventos (se fornecido)
-    if len(fields) == 7:
-        events_str = fields[6]
-        if not validate_events_field(events_str, line_idx, log):
+    # 4. Validação do campo de eventos. A esporádica precisa listar as ocorrências.
+    events_str = fields[6] if len(fields) == 7 else ""
+    if events_str or t_period < 0:
+        if not validate_events_field(events_str, t_period, line_idx, log):
             return False
 
     return True

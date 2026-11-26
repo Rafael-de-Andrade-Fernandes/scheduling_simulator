@@ -55,7 +55,7 @@ def run_console(file_path, output_dir):
         exit(1)
 
     state = engine.run_to_end()
-    print("\n".join(state.log))
+    print("\n".join(engine.full_log()))
 
     shapes, width, height = build_gantt(state.result)
     os.makedirs(output_dir, exist_ok=True)

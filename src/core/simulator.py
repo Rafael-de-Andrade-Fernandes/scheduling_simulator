@@ -5,9 +5,13 @@ from choose_task import choose_task, draws, get_algorithm, normalize_algorithm
 from copy import deepcopy
 import random
 
-from TCB import NEW, READY, RUNNING, SUSPENDED, FINISHED
+from TCB import NEW, READY, RUNNING, SUSPENDED, FINISHED, QUEUED, BOUND, IDLE, make_instances
+from task_fields import BACKGROUND
+import servers
+from task_fields import PERIODIC
 from simulation_state import simulation_state
 from state_editor import edit_state
+from global_clock import advance_clock, set_clock, reset_clock
 from task_fields import positive_integer, validate_changes
 from simulation_result import Event, TaskInfo, SimulationResult, SIMULATION_LIMIT
 
@@ -29,7 +33,7 @@ def load_system(file_path, log):
 def check_task(task, seen_ids, seen_colors):
     if task.id in seen_ids or task.color in seen_colors:
         raise ValueError('Identificadores e cores precisam ser exclusivos por tarefa.')
-    if task.period <= 0 or task.deadline <= 0 or task.duration <= 0 or task.arrival < 0:
+    if task.deadline <= 0 or task.duration <= 0 or task.arrival < 0:
         raise ValueError('A definição periódica contém um tempo ou identificador inválido.')
 
 
@@ -49,11 +53,16 @@ def start_simulation(algorithm, num_cpus, task_list):
         seen_ids.add(task.id)
         seen_colors.add(task.color)
 
+    # Os dados de apresentação vêm da definição da tarefa (antes de criar as instâncias).
     result = SimulationResult(algorithm, num_cpus, [TaskInfo(task) for task in tasks])
+    # A tarefa esporádica já nasce com uma instância para cada instante listado.
+    instances = []
+    for task in tasks:
+        instances.extend(make_instances(task))
     initial_state = simulation_state(
         algorithm=algorithm,
         processors_list=initialize_processors(num_cpus),
-        tasks=tasks,
+        tasks=instances,
         result=result,
     )
     return initial_state
@@ -62,7 +71,8 @@ def start_simulation(algorithm, num_cpus, task_list):
 # ---------- Etapas de um tick ----------
 
 # Passo 1: tarefas Novas cuja chegada já aconteceu passam para Pronta (ou Suspensa)
-# e já agendam a próxima instância.
+# e já agendam a próxima instância. Aperiódicas e esporádicas não competem pelas CPUs:
+# vão para a fila de aperiódicas (QUEUED), de onde só um servidor poderá retirá-las.
 def release_arrivals(state):
     while True:
         arrived = [task for task in state.tasks_in(NEW) if task.arrival <= state.tick]
@@ -71,9 +81,14 @@ def release_arrivals(state):
         for task in arrived:
             if task.starts_suspended:
                 state.change_state(task, SUSPENDED)
-            else:
+            elif task.server_type is not None:
+                # O servidor começa ocioso; servers.start_of_tick dá a capacidade e o põe na disputa.
+                state.change_state(task, IDLE)
+            elif task.kind == PERIODIC:
                 state.change_state(task, READY)
                 state.reschedule_needed = True
+            else:
+                state.change_state(task, QUEUED)
             state.result.events.append(Event("arrival", state.tick, task.id, task.instance_number))
             state.enqueue_next_instance(task)
             state.log.append(f"Task {task.id}({task.instance_number}) has arrived at tick {state.tick}.")
@@ -81,9 +96,13 @@ def release_arrivals(state):
 
 # Passo 2: marca (uma única vez) as instâncias que passaram do prazo.
 # Estar atrasada é um evento: a tarefa continua na fila e pode terminar depois.
+# Servidores não têm trabalho próprio, então não perdem prazo.
 def check_deadlines(state):
-    active_tasks = state.tasks_in(READY) + state.tasks_in(RUNNING) + state.tasks_in(SUSPENDED)
+    active_tasks = (state.tasks_in(READY) + state.tasks_in(RUNNING) + state.tasks_in(SUSPENDED)
+                    + state.tasks_in(QUEUED) + state.tasks_in(BOUND))
     for task in active_tasks:
+        if task.server_type is not None:
+            continue
         if task.absolute_deadline <= state.tick and not task.is_late:
             state.log.append(f"SCHEADULING ERROR: Task {task.id}({task.instance_number}) has not completed its execution within its deadline at tick {state.tick}.")
             state.result.events.append(Event("deadline_miss", state.tick, task.id, task.instance_number))
@@ -114,13 +133,30 @@ def schedule(state):
     rng.setstate(state.random_state)
     draws.clear()
 
+    # Servidores de background só usam CPU que sobrar (prioridade abaixo de todas).
+    background = [task for task in candidates if task.server_type == BACKGROUND]
+    candidates = [task for task in candidates if task.server_type != BACKGROUND]
+
+    # Um servidor que ainda não atende ninguém só ocupa CPU se sobrar aperiódica na fila
+    # para ele (senão a CPU ficaria parada enquanto outra tarefa espera).
+    jobs_left = len(state.tasks_in(QUEUED))
     selected = []
-    vacancies = min(len(state.processors_list), len(candidates))
-    for i in range(vacancies):
-        chosen = choose_task(candidates, state.algorithm, rng, state)
-        candidates.remove(chosen)
-        selected.append(chosen)
+    for group in (candidates, background):
+        while len(selected) < len(state.processors_list) and len(group) > 0:
+            chosen = choose_task(group, state.algorithm, rng, state)
+            group.remove(chosen)
+            if chosen.server_type is not None and chosen.serving is None:
+                if jobs_left == 0:
+                    continue
+                jobs_left -= 1
+            selected.append(chosen)
     state.random_state = rng.getstate()
+
+    # Os servidores escolhidos já pegam a aperiódica, na ordem de prioridade (a mais
+    # prioritária recebe a mais antiga da fila).
+    for task in selected:
+        if task.server_type is not None and task.serving is None:
+            servers.take_next_job(state, task)
 
     record_draws(state, selected, previously_running)
 
@@ -148,23 +184,46 @@ def apply_selection(state, selected, previously_running):
     pair_cpus_tasks(state.tasks_in(RUNNING), state.processors_list)
 
 
-# Passo 4: cada CPU executa 1 tick. Devolve o que cada CPU fez (None = CPU parada).
+# Passo 4: cada CPU executa 1 tick. Devolve duas linhas, uma posição por CPU:
+#   tick_row    a instância que executou (None = CPU parada)
+#   server_row  o servidor que estava na CPU (None = não era um servidor)
 def execute_tick(state):
     tick_row = []
+    server_row = []
     for cpu in state.processors_list:
         if cpu.task_running is None:
             tick_row.append(None)
+            server_row.append(None)
             state.log.append(f"Processor: {cpu.id}: No task is running at tick {state.tick} -> {state.tick + 1}.")
             continue
 
         task = cpu.task_running
+        if task.server_type is not None:
+            tick_row.append(execute_server(state, cpu, task))
+            server_row.append((task.id, task.instance_number))
+            continue
+        server_row.append(None)
         tick_row.append((task.id, task.instance_number))
         state.log.append(f"Processor {cpu.id}: Task {task.id}({task.instance_number}) is running at tick {state.tick} -> {state.tick + 1}.")
         task.computational_time += 1
 
         if task.computational_time >= task.duration:
             finish_task(state, task)
-    return tick_row
+    return tick_row, server_row
+
+
+# Um servidor na CPU executa 1 tick da aperiódica que atende. Devolve o que a CPU executou.
+def execute_server(state, cpu, server):
+    job = servers.serve_one_tick(state, server)
+    if job is None:
+        state.log.append(f"Processor {cpu.id}: server {server.id} has no aperiodic request at tick "
+                         f"{state.tick} -> {state.tick + 1}.")
+        return None
+    state.log.append(f"Processor {cpu.id}: Task {job.id}({job.instance_number}) is running on server "
+                     f"{server.id} at tick {state.tick} -> {state.tick + 1}.")
+    if job.computational_time >= job.duration:
+        finish_task(state, job)
+    return (job.id, job.instance_number)
 
 
 # Termina uma instância: o estado vira FINISHED e a CPU é liberada.
@@ -173,7 +232,7 @@ def finish_task(state, task):
     state.change_state(task, FINISHED)
     if len(state.tasks_in(READY)) > 0:
         state.reschedule_needed = True
-    if task.instance_number == SIMULATION_LIMIT:
+    if task.kind == PERIODIC and task.instance_number == SIMULATION_LIMIT:
         state.log.append(f"Task {task.id}({task.instance_number}) has executed {SIMULATION_LIMIT} times and has reached the simulation limit at tick {state.tick} -> {state.tick + 1}.")
 
 
@@ -186,19 +245,24 @@ def scale(current_state):
     # (tarefa.processor e cpu.task_running apontam um para o outro).
     state = deepcopy(current_state)
     result = state.result
+    # O log do novo estado começa vazio: guarda só as mensagens deste tick.
+    state.log = []
 
     state.log.append(f"==================== TICK: {state.tick} ===================")
 
     release_arrivals(state)
+    servers.start_of_tick(state)
     check_deadlines(state)
     schedule_if_needed(state)
-    tick_row = execute_tick(state)
+    tick_row, server_row = execute_tick(state)
+    servers.end_of_tick(state)
 
     # Registra o que aconteceu neste tick para o gráfico de Gantt
     result.timeline.append(tick_row)
+    result.server_timeline.append(server_row)
     result.suspended_timeline.append([(task.id, task.instance_number)
                                       for task in state.tasks_in(SUSPENDED)])
-    state.tick = state.tick + 1
+    advance_clock()
     result.total_ticks = state.tick
     state.refresh_result()
     return state
@@ -210,6 +274,8 @@ def scale(current_state):
 #   (parecido com um vetor de structs em C, uma cópia por tick).
 #
 # Avançar calcula um novo estado e o acrescenta ao fim; voltar descarta o último.
+# O instante atual não fica dentro do estado: é o relógio global (global_clock.py).
+# Avançar soma 1 a ele e voltar o acompanha (history[t] é sempre o estado do instante t).
 # Voltar e avançar de novo dá o mesmo resultado, porque o estado guarda também o gerador
 # de números aleatórios (os sorteios de desempate se repetem).
 class Simulator:
@@ -219,6 +285,7 @@ class Simulator:
     # Esquece a simulação carregada.
     def reset(self):
         self.history = []
+        reset_clock()
 
     # Diz se já existe uma configuração carregada.
     def is_loaded(self):
@@ -232,11 +299,13 @@ class Simulator:
     # Em caso de erro, levanta ValueError com o log e o motivo do erro.
     def load(self, file_path):
         log = []
+        reset_clock()
         try:
             algorithm, quantum, num_cpus, task_list = load_system(file_path, log)
             state = start_simulation(algorithm, num_cpus, task_list)
         except ValueError as error:
             self.history = []
+            reset_clock()
             raise ValueError("\n".join(log + [str(error)]))
         state.log = log
         self.history = [state]
@@ -251,10 +320,19 @@ class Simulator:
     def can_step_back(self):
         return len(self.history) > 1
 
+    # Junta as mensagens de todos os estados do histórico, em ordem (o log completo da simulação).
+    def full_log(self):
+        lines = []
+        for state in self.history:
+            lines.extend(state.log)
+        return lines
+
     # Descarta o último tick e devolve o estado anterior, sem recalculá-lo.
     def step_back(self):
         if self.can_step_back():
             self.history.pop()
+            # O estado no índice t é o do instante t: o relógio global volta junto.
+            set_clock(len(self.history) - 1)
         return self.current()
 
     # Avança até a simulação terminar (ou parar numa suspensão manual que só o usuário retoma).

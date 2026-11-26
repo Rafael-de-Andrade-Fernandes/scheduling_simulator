@@ -98,15 +98,7 @@ def extract_task_list(file_path, log):
 
         task = TCB.TCB(task_line)
         task.color = task.color.upper()
-        if task.period == 0:
-            log.append(f"Warning: Line {i+1} ignored. Task ID {task.id} is aperiodic (period=0) and not supported yet.")
-            continue
         task_list.append(task)
         log.append(str(task))
-
-    # Se todas as tarefas eram aperiódicas, a simulação começa vazia (já terminada).
-    # Os avisos acima já informaram ao usuário quais linhas foram ignoradas.
-    if len(task_list) == 0:
-        log.append("Warning: No periodic tasks to simulate. All tasks were ignored.")
 
     return task_list

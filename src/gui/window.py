@@ -181,7 +181,7 @@ class SimulatorWindow:
 
         tkinter.Label(form, text="Estado", anchor="w").grid(row=0, column=0, sticky="w", pady=2)
         self.task_state = ttk.Combobox(form, width=16, state="disabled",
-                                      values=("Nova", "Pronta", "Executando", "Suspensa", "Finalizada"))
+                                      values=("Nova", "Pronta", "Executando", "Suspensa", "Finalizada", "Na fila"))
         self.task_state.grid(row=0, column=1, sticky="e", pady=2, padx=(6, 0))
         self.task_state.bind("<FocusIn>", self.on_edit_focus)
         self.task_state.bind("<<ComboboxSelected>>", self.on_task_state_selected)
@@ -321,7 +321,7 @@ class SimulatorWindow:
         status = ("concluída" if state.is_finished else "aguardando retomada de tarefa suspensa"
                   if state.is_blocked else "em andamento")
         return (f"Instante atual: {state.tick} | Simulação {status}\n\n"
-                + make_report(state.result) + "\n\n--- Log da simulação ---\n" + "\n".join(state.log))
+                + make_report(state.result) + "\n\n--- Log da simulação ---\n" + "\n".join(self.engine.full_log()))
 
     # Atualiza gráfico, seleção e campos a partir do mesmo retrato consistente.
     def draw_state(self, state):
@@ -528,8 +528,16 @@ class SimulatorWindow:
         self.panel_hint.configure(text=hint)
 
         cpu = str(info.processor.id) if info.processor else 'nenhuma'
-        lines = (f"Estado: {state_name}\nExecutado nesta instância: {info.computational_time}/{info.duration}\n"
-                 f"Prazo absoluto: {info.absolute_deadline}\nAtrasada: {'sim' if info.is_late else 'não'} | CPU atual: {cpu}\n")
+        if info.server_type is not None:
+            # Servidor: não tem trabalho próprio; mostra a capacidade e quem ele atende.
+            names = {"BS": "Background", "PS": "Polling", "DS": "Deferrable", "SS": "Sporadic"}
+            capacity = "sem limite" if info.server_type == "BS" else f"{info.capacity}/{info.duration}"
+            serving = f"{info.serving.id}({info.serving.instance_number})" if info.serving else "nenhuma"
+            lines = (f"Estado: {state_name} | CPU atual: {cpu}\nServidor {names[info.server_type]} | "
+                     f"capacidade: {capacity}\nAtendendo: {serving}\n")
+        else:
+            lines = (f"Estado: {state_name}\nExecutado nesta instância: {info.computational_time}/{info.duration}\n"
+                     f"Prazo absoluto: {info.absolute_deadline}\nAtrasada: {'sim' if info.is_late else 'não'} | CPU atual: {cpu}\n")
         for name, value in make_task_status(self.result, task_id):
             lines += f"{name}: {value}\n"
         self.set_status_text(lines.strip())
