@@ -46,8 +46,8 @@ def default_paths():
 
 
 # Modo sem janela: executa tudo, imprime o log, gera o SVG e termina.
-def run_console(file_path, output_dir):
-    engine = Simulator()
+def run_console(file_path, output_dir, reject_unschedulable):
+    engine = Simulator(reject_unschedulable)
     try:
         engine.load(file_path)
     except ValueError as error:
@@ -72,15 +72,17 @@ def main(argv=None):
     parser.add_argument('config', nargs='?', default=default_config, help='Arquivo de configuração')
     parser.add_argument('--console', action='store_true', help='Executar sem interface e salvar SVG')
     parser.add_argument('--output-dir', default=default_output, help='Diretório de saída do gráfico')
+    parser.add_argument('--sem-recusa', action='store_true',
+                        help='Não recusar tarefas que reprovam no teste de escalonabilidade (só avisar)')
     args = parser.parse_args(argv)
     output_dir = os.path.abspath(args.output_dir)
 
     if not args.console:
-        run_gui(Simulator(), args.config, output_dir)
+        run_gui(Simulator(not args.sem_recusa), args.config, output_dir)
         return 0
 
     try:
-        run_console(args.config, output_dir)
+        run_console(args.config, output_dir, not args.sem_recusa)
     except OSError as error:
         print(f'Erro ao gravar a imagem: {error}', file=sys.stderr)
         return 1

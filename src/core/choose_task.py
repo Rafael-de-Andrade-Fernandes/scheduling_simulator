@@ -90,8 +90,8 @@ def break_tie(t1, t2, rng=None):
         return t1 if has_proc1 > has_proc2 else t2
 
     # 2. Menor deadline
-    if t1.deadline != t2.deadline:
-        return t1 if t1.deadline < t2.deadline else t2
+    if t1.relative_deadline != t2.relative_deadline:
+        return t1 if t1.relative_deadline < t2.relative_deadline else t2
 
     # 3. Menor tempo de chegada (arrival)
     if t1.arrival != t2.arrival:
@@ -127,8 +127,8 @@ def choose_task(tasks, algorithm, rng=None, state=None):
 
 
 # Algoritmos disponíveis. Menor nota = maior prioridade.
-#   RM:  ganha quem tem o menor período
+#   RM:  ganha quem tem o menor período (ver TCB.rate_period para aperiódicas/esporádicas)
 #   EDF: ganha quem tem o prazo absoluto mais próximo
 # Para incluir outro algoritmo, basta acrescentar uma linha aqui.
-register_algorithm('RM', lambda task: task.period)
+register_algorithm('RM', lambda task: task.rate_period)
 register_algorithm('EDF', lambda task: task.absolute_deadline)

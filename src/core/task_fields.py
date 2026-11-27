@@ -1,6 +1,7 @@
 """Conversão e validação dos campos editáveis de uma tarefa."""
 import ast
 from copy import deepcopy
+import math
 import re
 
 # Campos de uma tarefa que o usuário pode alterar (o ID não muda nunca)
@@ -26,6 +27,10 @@ def normalize_task_id(value):
 #   período = 0  aperiódica: é liberada uma única vez, no ingresso
 #   período < 0  esporádica: o valor absoluto é o intervalo mínimo entre duas ocorrências,
 #                que são listadas no campo de eventos (instantes relativos ao ingresso)
+# Limite de ocorrências de uma tarefa esporádica (orientação do professor). Todas as
+# ocorrências vêm listadas no arquivo.
+SPORADIC_LIMIT = 100
+
 PERIODIC = "periodic"
 APERIODIC = "aperiodic"
 SPORADIC = "sporadic"
@@ -54,6 +59,15 @@ def period_kind(period):
     if period == 0:
         return APERIODIC
     return SPORADIC
+
+
+# Prazo absoluto de uma instância. Uma aperiódica com prazo 0 não tem prazo (seção 2.8.2):
+# o prazo absoluto vira "infinito", então ela nunca perde prazo, fica por último no EDF e
+# é atendida pela ordem de chegada (FIFO) na fila do servidor.
+def absolute_deadline_of(arrival, deadline):
+    if deadline == 0:
+        return math.inf
+    return arrival + deadline
 
 
 # Converte um texto em inteiro (de qualquer sinal) e informa o campo na mensagem de erro.
@@ -97,6 +111,9 @@ def parse_events(value, period):
         if not item.strip().isdigit():
             raise ValueError(message)
         times.append(int(item))
+    if len(times) > SPORADIC_LIMIT:
+        raise ValueError(f"Uma tarefa esporádica pode ter no máximo {SPORADIC_LIMIT} ocorrências "
+                         f"(foram informadas {len(times)}).")
     times.sort()
     for before, after in zip(times, times[1:]):
         if after - before < -period:
@@ -140,9 +157,13 @@ def validate_changes(task, changes, is_new=False):
     if not re.fullmatch(r"[0-9A-F]{6}", values["color"]):
         raise ValueError("Cor inválida. Use seis dígitos RGB hexadecimais, por exemplo FF0000.")
 
-    for key, label in (("arrival", "Ingresso"), ("duration", "Duração"), ("deadline", "Prazo")):
-        values[key] = positive_integer(values[key], label, 0 if key == "arrival" else 1)
     values["period"] = to_integer(values["period"], "Período")
+    # Só a aperiódica pode ter prazo 0 (= sem prazo); as outras precisam de prazo >= 1.
+    for key, label in (("arrival", "Ingresso"), ("duration", "Duração"), ("deadline", "Prazo")):
+        minimum = 1
+        if key == "arrival" or (key == "deadline" and period_kind(values["period"]) == APERIODIC):
+            minimum = 0
+        values[key] = positive_integer(values[key], label, minimum)
 
     if not is_new and period_kind(values["period"]) != period_kind(task.period):
         raise ValueError("O tipo da tarefa (periódica, aperiódica ou esporádica) não muda durante a simulação: "

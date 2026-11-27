@@ -47,9 +47,12 @@ def task_is_valid(task_line, i, log, seen_ids=None, seen_colors=None):
 
     # Regras de limite: duration e deadline > 0; arrival >= 0.
     # O período pode ser > 0 (periódica), 0 (aperiódica) ou < 0 (esporádica).
-    if t_duration <= 0 or t_deadline <= 0 or t_arrival < 0:
+    # Só a aperiódica pode ter deadline 0, que quer dizer "sem prazo" (seção 2.8.2).
+    deadline_ok = t_deadline > 0 or (t_deadline == 0 and t_period == 0)
+    if t_duration <= 0 or not deadline_ok or t_arrival < 0:
         log.append(f"Warning: Line {line_idx} has invalid numeric parameters. "
-                   "duration and deadline must be > 0; arrival must be >= 0.")
+                   "duration and deadline must be > 0 (deadline 0 only for aperiodic tasks); "
+                   "arrival must be >= 0.")
         return False
 
     # Servidores (BSxx, PSxx, DSxx, SSxx) são tarefas periódicas (item 2 do projeto B).

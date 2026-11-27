@@ -1,5 +1,7 @@
 """Bloco de controle por instância, separado de processadores e renderização."""
-from task_fields import normalize_task_id, parse_events, period_kind, server_type_of, SPORADIC
+import math
+
+from task_fields import normalize_task_id, parse_events, period_kind, server_type_of, absolute_deadline_of, SPORADIC
 
 # Estados possíveis de uma instância (como um enum em C).
 # O nome em português é o mesmo que aparece na interface.
@@ -57,7 +59,7 @@ class TCB:
 
         # 5. Prazos absolutos calculados
         self.end_period = self.arrival + self.period
-        self.absolute_deadline = self.arrival + self.deadline
+        self.absolute_deadline = absolute_deadline_of(self.arrival, self.deadline)
 
         # 6. Lista de eventos opcionais
         # Na tarefa esporádica são os instantes das ocorrências (ver parse_events em task_fields.py)
@@ -65,6 +67,25 @@ class TCB:
             self.events = parse_events(fields[6], self.period)
         else:
             self.events = []
+
+    # Prazo relativo para comparar tarefas (aperiódica sem prazo, valor 0, conta como infinito).
+    @property
+    def relative_deadline(self):
+        if self.deadline == 0:
+            return math.inf
+        return self.deadline
+
+    # Período que dá a prioridade no RM: o próprio período (periódica), o intervalo mínimo
+    # (esporádica, |período|) ou, na aperiódica, que não tem taxa, o prazo relativo (sem
+    # prazo: prioridade mais baixa). Só importa para aperiódicas/esporádicas quando
+    # concorrem direto (sem servidor).
+    @property
+    def rate_period(self):
+        if self.period > 0:
+            return self.period
+        if self.period < 0:
+            return -self.period
+        return self.relative_deadline
 
     # Tipo da tarefa: PERIODIC, APERIODIC ou SPORADIC (ver task_fields.py).
     @property
@@ -110,7 +131,7 @@ class TCB:
         # Atualiza a linha temporal para o próximo ciclo periódico
         next_instance.arrival = arrival
         next_instance.end_period = next_instance.arrival + next_instance.period
-        next_instance.absolute_deadline = next_instance.arrival + next_instance.deadline
+        next_instance.absolute_deadline = absolute_deadline_of(next_instance.arrival, next_instance.deadline)
 
         return next_instance
 
@@ -143,7 +164,7 @@ def make_instances(task):
     times = [int(text) for text in task.events]
     task.arrival = creation + times[0]
     task.end_period = task.arrival
-    task.absolute_deadline = task.arrival + task.deadline
+    task.absolute_deadline = absolute_deadline_of(task.arrival, task.deadline)
     instances = [task]
     for number in range(2, len(times) + 1):
         instances.append(task.new_instance(number, creation + times[number - 1]))

@@ -8,7 +8,8 @@ import random
 from TCB import NEW, READY, RUNNING, SUSPENDED, FINISHED, QUEUED, BOUND, IDLE, make_instances
 from task_fields import BACKGROUND
 import servers
-from task_fields import PERIODIC
+from schedulability import admit_tasks, check_state
+from task_fields import PERIODIC, APERIODIC
 from simulation_state import simulation_state
 from state_editor import edit_state
 from global_clock import advance_clock, set_clock, reset_clock
@@ -33,7 +34,7 @@ def load_system(file_path, log):
 def check_task(task, seen_ids, seen_colors):
     if task.id in seen_ids or task.color in seen_colors:
         raise ValueError('Identificadores e cores precisam ser exclusivos por tarefa.')
-    if task.deadline <= 0 or task.duration <= 0 or task.arrival < 0:
+    if task.deadline < 0 or (task.deadline == 0 and task.kind != APERIODIC) or task.duration <= 0 or task.arrival < 0:
         raise ValueError('A definição periódica contém um tempo ou identificador inválido.')
 
 
@@ -71,8 +72,9 @@ def start_simulation(algorithm, num_cpus, task_list):
 # ---------- Etapas de um tick ----------
 
 # Passo 1: tarefas Novas cuja chegada já aconteceu passam para Pronta (ou Suspensa)
-# e já agendam a próxima instância. Aperiódicas e esporádicas não competem pelas CPUs:
-# vão para a fila de aperiódicas (QUEUED), de onde só um servidor poderá retirá-las.
+# e já agendam a próxima instância. Aperiódicas e esporádicas vão para a fila de aperiódicas
+# (QUEUED), de onde só um servidor pode retirá-las; se não houver servidor no sistema,
+# vão para Pronta e concorrem direto com as periódicas.
 def release_arrivals(state):
     while True:
         arrived = [task for task in state.tasks_in(NEW) if task.arrival <= state.tick]
@@ -84,7 +86,8 @@ def release_arrivals(state):
             elif task.server_type is not None:
                 # O servidor começa ocioso; servers.start_of_tick dá a capacidade e o põe na disputa.
                 state.change_state(task, IDLE)
-            elif task.kind == PERIODIC:
+            elif task.kind == PERIODIC or not state.has_servers():
+                # Sem servidor no sistema, a aperiódica concorre direto com as periódicas.
                 state.change_state(task, READY)
                 state.reschedule_needed = True
             else:
@@ -152,8 +155,8 @@ def schedule(state):
             selected.append(chosen)
     state.random_state = rng.getstate()
 
-    # Os servidores escolhidos já pegam a aperiódica, na ordem de prioridade (a mais
-    # prioritária recebe a mais antiga da fila).
+    # Os servidores escolhidos já pegam a aperiódica, na ordem de prioridade (o mais
+    # prioritário recebe a da frente da fila; ver servers.aperiodic_queue).
     for task in selected:
         if task.server_type is not None and task.serving is None:
             servers.take_next_job(state, task)
@@ -278,9 +281,15 @@ def scale(current_state):
 # Avançar soma 1 a ele e voltar o acompanha (history[t] é sempre o estado do instante t).
 # Voltar e avançar de novo dá o mesmo resultado, porque o estado guarda também o gerador
 # de números aleatórios (os sorteios de desempate se repetem).
+#
+# reject_unschedulable: se verdadeiro, tarefas que reprovam no teste de escalonabilidade não
+# entram no sistema (ao carregar o arquivo ou ao incluir/editar pela janela). Se falso, o
+# teste roda e só avisa. rejected guarda as mensagens das tarefas recusadas no último load.
 class Simulator:
-    def __init__(self):
+    def __init__(self, reject_unschedulable=True):
         self.history = []
+        self.reject_unschedulable = reject_unschedulable
+        self.rejected = []
 
     # Esquece a simulação carregada.
     def reset(self):
@@ -302,6 +311,9 @@ class Simulator:
         reset_clock()
         try:
             algorithm, quantum, num_cpus, task_list = load_system(file_path, log)
+            # Teste de escalonabilidade antes de aceitar cada tarefa (projeto B, item 3)
+            task_list, self.rejected = admit_tasks(task_list, algorithm, num_cpus, log,
+                                                   self.reject_unschedulable)
             state = start_simulation(algorithm, num_cpus, task_list)
         except ValueError as error:
             self.history = []
@@ -319,6 +331,12 @@ class Simulator:
     # Diz se existe um tick anterior para onde voltar.
     def can_step_back(self):
         return len(self.history) > 1
+
+    # Resultado do teste de escalonabilidade do sistema no instante atual (texto para a janela).
+    def schedulability_text(self):
+        result = check_state(self.current())
+        verdict = "aprovado" if result.ok else "REPROVADO"
+        return f"Teste de escalonabilidade: {verdict} ({result.text})"
 
     # Junta as mensagens de todos os estados do histórico, em ordem (o log completo da simulação).
     def full_log(self):
@@ -344,6 +362,6 @@ class Simulator:
     # Aplica uma edição (ver state_editor.edit_state) ao estado atual.
     # Se for inválida, levanta ValueError e nada muda. Editar não cria um tick novo.
     def edit(self, **changes):
-        edited = edit_state(self.current(), **changes)
+        edited = edit_state(self.current(), reject_unschedulable=self.reject_unschedulable, **changes)
         self.history[-1] = edited
         return edited

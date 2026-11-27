@@ -65,6 +65,10 @@ class SimulatorWindow:
         self.forward_button = tkinter.Button(toolbar, text="Passo >>", command=self.on_step_forward)
         self.forward_button.pack(side="left", padx=6)
         tkinter.Button(toolbar, text="Salvar imagem (SVG)...", command=self.on_save).pack(side="left")
+        # Teste de escalonabilidade: recusar (ou só avisar) tarefas que reprovam
+        self.reject_var = tkinter.BooleanVar(value=self.engine.reject_unschedulable)
+        tkinter.Checkbutton(toolbar, text="Recusar tarefas reprovadas no teste", variable=self.reject_var,
+                            command=self.on_toggle_reject).pack(side="left", padx=6)
 
         self.path_label = tkinter.Label(toolbar, text=self.config_path, anchor="w")
         self.path_label.pack(side="left", padx=10)
@@ -222,6 +226,11 @@ class SimulatorWindow:
             self.update_controls()
             self.ensure_started()
 
+    # Liga/desliga a recusa de tarefas que reprovam no teste de escalonabilidade.
+    # Vale para as próximas inclusões e edições e para o próximo carregamento de arquivo.
+    def on_toggle_reject(self):
+        self.engine.reject_unschedulable = self.reject_var.get()
+
     # Carrega a configuração uma única vez e exibe erros de entrada ao usuário.
     def ensure_started(self):
         if self.engine.is_loaded():
@@ -234,6 +243,9 @@ class SimulatorWindow:
             return False
         self.draw_state(self.engine.current())
         self.update_controls()
+        if self.engine.rejected:
+            messagebox.showwarning("Teste de escalonabilidade",
+                                   "Tarefas recusadas por reprovarem no teste:\n\n" + "\n".join(self.engine.rejected))
         return True
 
     # Agenda execução automática, preservando histórico e apresentação final única.
@@ -320,8 +332,8 @@ class SimulatorWindow:
     def state_message(self, state):
         status = ("concluída" if state.is_finished else "aguardando retomada de tarefa suspensa"
                   if state.is_blocked else "em andamento")
-        return (f"Instante atual: {state.tick} | Simulação {status}\n\n"
-                + make_report(state.result) + "\n\n--- Log da simulação ---\n" + "\n".join(self.engine.full_log()))
+        return (f"Instante atual: {state.tick} | Simulação {status}\n"
+                + self.engine.schedulability_text() + "\n\n" + make_report(state.result) + "\n\n--- Log da simulação ---\n" + "\n".join(self.engine.full_log()))
 
     # Atualiza gráfico, seleção e campos a partir do mesmo retrato consistente.
     def draw_state(self, state):
@@ -536,8 +548,9 @@ class SimulatorWindow:
             lines = (f"Estado: {state_name} | CPU atual: {cpu}\nServidor {names[info.server_type]} | "
                      f"capacidade: {capacity}\nAtendendo: {serving}\n")
         else:
+            deadline = "sem prazo" if info.deadline == 0 else info.absolute_deadline
             lines = (f"Estado: {state_name}\nExecutado nesta instância: {info.computational_time}/{info.duration}\n"
-                     f"Prazo absoluto: {info.absolute_deadline}\nAtrasada: {'sim' if info.is_late else 'não'} | CPU atual: {cpu}\n")
+                     f"Prazo absoluto: {deadline}\nAtrasada: {'sim' if info.is_late else 'não'} | CPU atual: {cpu}\n")
         for name, value in make_task_status(self.result, task_id):
             lines += f"{name}: {value}\n"
         self.set_status_text(lines.strip())

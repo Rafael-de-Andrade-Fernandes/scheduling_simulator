@@ -6,7 +6,8 @@ from processor import processor
 from TCB import TCB, NEW, READY, RUNNING, SUSPENDED, FINISHED, REMOVED, QUEUED, make_instances
 from simulation_result import Event, TaskInfo, SystemEvent
 from choose_task import get_algorithm, normalize_algorithm
-from task_fields import TASK_FIELDS, PERIODIC, BACKGROUND, positive_integer, validate_changes, normalize_task_id, release_gap, server_type_of
+from schedulability import check_state
+from task_fields import TASK_FIELDS, PERIODIC, BACKGROUND, positive_integer, validate_changes, normalize_task_id, release_gap, server_type_of, absolute_deadline_of
 
 # Estados que o usuário pode escolher na interface (REMOVED só é alcançado removendo a tarefa).
 # QUEUED (fila de aperiódicas) só vale para tarefas aperiódicas e esporádicas.
@@ -23,8 +24,9 @@ TASK_STATES = (NEW, READY, RUNNING, SUSPENDED, FINISHED, QUEUED)
 #       task_state  novo estado da tarefa (um de TASK_STATES)
 #   add_task        dicionário com os campos de uma nova tarefa (inclui o "id")
 #   remove_task_id  ID da tarefa a remover
+#   reject_unschedulable  recusa a edição que faça o sistema reprovar no teste de escalonabilidade
 def edit_state(state, algorithm=None, num_cpus=None, task_id=None, changes=None, task_state=None,
-               add_task=None, remove_task_id=None):
+               add_task=None, remove_task_id=None, reject_unschedulable=True):
     edited = deepcopy(state)
     descriptions = []
     if algorithm is not None:
@@ -45,11 +47,30 @@ def edit_state(state, algorithm=None, num_cpus=None, task_id=None, changes=None,
         remove_task(edited, remove_task_id)
         descriptions.append(f"tarefa {remove_task_id} removida")
 
+    check_schedulability(state, edited, reject_unschedulable)
     edited.reschedule_needed |= edit_requires_rescheduling(state, edited)
     edited.refresh_result()
     if descriptions:
         edited.log.append(f"[Edição no instante {edited.tick}] " + ", ".join(descriptions) + ".")
     return edited
+
+
+# Teste de escalonabilidade depois da edição (projeto B, item 3). A edição é recusada se o
+# sistema passar a reprovar, ou se já reprovava e a edição piora a situação (mais carga ou
+# limite menor). Com a recusa desligada, só deixa um aviso no log.
+def check_schedulability(before, after, reject):
+    old = check_state(before)
+    new = check_state(after)
+    if new.ok:
+        return
+    worse = old.ok or new.total > old.total + 1e-9 or new.limit < old.limit - 1e-9
+    if not worse:
+        return
+    if reject:
+        raise ValueError(f"A alteração faz o sistema reprovar no teste de escalonabilidade ({new.text}). "
+                         "Ela não foi aplicada. (A recusa pode ser desligada na barra de ferramentas.)")
+    after.log.append(f"Warning: the system fails the schedulability test after the edit ({new.text}); "
+                     "accepted because rejection is disabled.")
 
 
 # ---------- Sistema: algoritmo e CPUs ----------
@@ -141,11 +162,15 @@ def edit_task(state, task_id, changes, task_state):
                          "aperiódicas) e não pode ser alterado manualmente. Remova o servidor se quiser desligá-lo.")
     if task.server_type is not None:
         target = None
-    if target in (READY, RUNNING) and task.kind != PERIODIC:
-        raise ValueError("Tarefas aperiódicas e esporádicas não competem pelas CPUs: esperam na fila de "
-                         "aperiódicas e só um servidor pode executá-las.")
+    # Com servidor no sistema, aperiódicas só executam por ele; sem servidor, concorrem direto.
+    if target in (READY, RUNNING) and task.kind != PERIODIC and state.has_servers():
+        raise ValueError("Com servidores no sistema, tarefas aperiódicas e esporádicas não competem pelas "
+                         "CPUs: esperam na fila de aperiódicas e só um servidor pode executá-las.")
     if target == QUEUED and task.kind == PERIODIC:
         raise ValueError("A fila de aperiódicas é só para tarefas aperiódicas e esporádicas.")
+    if target == QUEUED and not state.has_servers():
+        raise ValueError("Não há servidor no sistema: sem servidor, as aperiódicas concorrem direto pela CPU "
+                         "(estado Pronta).")
 
     values = validate_changes(task, changes)
     check_unique_color(state, values['color'], task_id)
@@ -232,7 +257,7 @@ def apply_values(task, siblings, values, changed_fields, arrival_changed):
         if other.state == NEW and (arrival_changed or 'period' in changed_fields):
             other.arrival = values["arrival"] + release_gap(values, task.instance_number, other.instance_number)
         other.end_period = other.arrival + other.period
-        other.absolute_deadline = other.arrival + other.deadline
+        other.absolute_deadline = absolute_deadline_of(other.arrival, other.deadline)
 
 
 # Ajusta os campos próprios de um servidor depois de editar suas características.
@@ -370,6 +395,11 @@ def remove_task(state, task_id):
             state.change_state(task.serving, QUEUED)
         state.change_state(task, REMOVED)
     state.info_of(task_id).removed_tick = state.tick
+    # Sem nenhum servidor restante, as aperiódicas que esperavam na fila passam a concorrer
+    # direto com as periódicas.
+    if not state.has_servers():
+        for job in state.tasks_in(QUEUED):
+            state.change_state(job, READY)
     state.result.events.append(Event('remove', state.tick, task_id, 0))
     state.result.system_events.append(SystemEvent(
         state.tick, f"Tarefa {task_id} removida; {len(cancelled)} instância(s) cancelada(s)"))

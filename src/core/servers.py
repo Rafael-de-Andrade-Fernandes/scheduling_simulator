@@ -1,7 +1,7 @@
 """Servidores de tarefas aperiódicas (projeto B, item 2): Background, Polling, Deferrable e Sporadic."""
 # Um servidor é uma tarefa periódica especial, indicada pelo prefixo do ID (BSxx, PSxx, DSxx ou
 # SSxx). Ele não tem trabalho próprio: quando ganha uma CPU, executa a aperiódica (ou esporádica)
-# da frente da fila de aperiódicas, na ordem de chegada (FIFO, seção 2.8.2 do capítulo). A
+# da frente da fila de aperiódicas (ordem da fila: ver abaixo, seção 2.8.2 do capítulo). A
 # aperiódica sai da fila e passa a "Em atendimento": fica só com esse servidor até terminar,
 # mesmo que ele perca a CPU ou a capacidade (item 2.2 do projeto B).
 #
@@ -27,11 +27,14 @@
 #       início desse intervalo. Intervalo ativo aqui = período em que o servidor pode atender
 #       (tem capacidade e pedido), uma simplificação da definição por níveis de prioridade.
 #
-# Sem nenhum servidor no sistema, as aperiódicas são atendidas por um Background Server
-# assumido pelo simulador (orientação do professor): ver ensure_default_server.
+# Ordem da fila de aperiódicas (seção 2.8.2 e orientação do professor): a que tem prazo é
+# atendida por EDF (menor prazo absoluto primeiro); a sem prazo (prazo 0) fica depois, por
+# ordem de chegada (FIFO). Prazos iguais também seguem a ordem de chegada.
+#
+# Sem nenhum servidor no sistema, as aperiódicas não vão para a fila: concorrem diretamente
+# com as periódicas pela CPU (orientação do professor). Ver simulator.release_arrivals.
 
-from TCB import TCB, NEW, READY, RUNNING, QUEUED, BOUND, IDLE
-from simulation_result import Event, TaskInfo, SystemEvent
+from TCB import NEW, READY, RUNNING, QUEUED, BOUND, IDLE
 from task_fields import BACKGROUND, POLLING, DEFERRABLE, SPORADIC_SERVER, PERIODIC
 
 
@@ -65,36 +68,11 @@ def can_serve(state, server):
 
 # Início do tick (depois das chegadas): repõe capacidades e atualiza quem disputa CPU.
 def start_of_tick(state):
-    ensure_default_server(state)
     for server in servers_in(state):
         if server.state == NEW:
             continue
         replenish(state, server)
         update_server_state(state, server)
-
-
-# Se há aperiódica/esporádica para atender e nenhum servidor no sistema, cria um Background
-# Server padrão (ID BS00, ou BS000... se já usado), que entra ocioso neste instante.
-def ensure_default_server(state):
-    if state.has_servers() or not aperiodic_work_left(state):
-        return
-    used_ids = [info.id for info in state.result.tasks]
-    used_colors = [info.color for info in state.result.tasks]
-    server_id = "BS00"
-    while server_id in used_ids:
-        server_id = server_id + "0"
-    color = 0x808080
-    while f"{color:06X}" in used_colors:
-        color = color + 1
-    # Capacidade, período e prazo não são usados pelo BS (ele não tem limite de capacidade).
-    server = TCB([server_id, f"{color:06X}", str(state.tick), "1", "1", "1", "[]"])
-    state.append_task(server)
-    state.change_state(server, IDLE)
-    state.result.tasks.append(TaskInfo(server))
-    state.result.events.append(Event("arrival", state.tick, server.id, server.instance_number))
-    state.result.system_events.append(SystemEvent(state.tick, f"Servidor {server_id} (background) assumido: "
-                                                              "não há servidor para as aperiódicas"))
-    state.log.append(f"No aperiodic server in the system: background server {server_id} assumed at tick {state.tick}.")
 
 
 # Fim do tick (depois da execução): o PS sem pedidos se suspende; quem não pode mais
@@ -169,10 +147,18 @@ def end_active_interval(state, server):
     server.consumed = 0
 
 
-# O servidor tira da fila de aperiódicas a da frente (FIFO) e passa a atendê-la.
+# Fila de aperiódicas na ordem de atendimento: EDF para quem tem prazo, depois FIFO
+# para quem não tem (o prazo infinito fica no fim; state_order é a ordem de chegada).
+def aperiodic_queue(state):
+    queue = state.tasks_in(QUEUED)
+    queue.sort(key=lambda job: (job.absolute_deadline, job.state_order))
+    return queue
+
+
+# O servidor tira da fila de aperiódicas a da frente e passa a atendê-la.
 # Não faz nada se a fila estiver vazia.
 def take_next_job(state, server):
-    queue = state.tasks_in(QUEUED)
+    queue = aperiodic_queue(state)
     if len(queue) == 0:
         return
     job = queue[0]
