@@ -1,4 +1,8 @@
-"""Algoritmos de escalonamento (RM, EDF) e regras de desempate."""
+"""Registro dos algoritmos de escalonamento e regras de desempate."""
+# Os algoritmos ficam na pasta src/algorithms/, um arquivo .py por algoritmo (ver rm.py lá).
+# Ao importar este módulo, todos os arquivos da pasta são carregados e registrados.
+import importlib.util
+import os
 import random
 
 
@@ -8,13 +12,17 @@ import random
 #   selector      (opcional) função que escolhe a tarefa no lugar do primary_key
 #   tick_event    (opcional) função chamada a cada tick; devolve True se precisa reescalonar
 #   edit_signature (opcional) resumo dos dados que uma edição pode mudar na decisão
+#   utilization_limit (opcional) limite de utilização para n tarefas em 1 CPU (teste de
+#                  escalonabilidade); None = algoritmo sem teste conhecido
 class SchedulingAlgorithm:
-    def __init__(self, name, primary_key, selector=None, tick_event=None, edit_signature=None):
+    def __init__(self, name, primary_key, selector=None, tick_event=None, edit_signature=None,
+                 utilization_limit=None):
         self.name = name
         self.primary_key = primary_key
         self.selector = selector
         self.tick_event = tick_event
         self.edit_signature = edit_signature
+        self.utilization_limit = utilization_limit
 
     # Resume os dados que uma edição pode alterar na escolha desta política.
     def priority_signature(self, task):
@@ -36,18 +44,58 @@ ALGORITHMS = {}
 
 
 # Acrescenta um algoritmo na tabela (sem mexer no relógio, no estado ou no carregador).
-def register_algorithm(name, primary_key=None, selector=None, tick_event=None, edit_signature=None):
+def register_algorithm(name, primary_key=None, selector=None, tick_event=None, edit_signature=None,
+                       utilization_limit=None):
     name = str(name).strip().upper()
     if not name or not name.isalnum() or not (callable(primary_key) or callable(selector)):
         raise ValueError("O algoritmo precisa de abreviação alfanumérica e função de prioridade.")
     if name in ALGORITHMS:
         raise ValueError(f"O algoritmo {name} já está registrado.")
-    for function in (selector, tick_event, edit_signature):
+    for function in (selector, tick_event, edit_signature, utilization_limit):
         if function is not None and not callable(function):
             raise ValueError("Os pontos de extensão do algoritmo precisam ser funções.")
     if primary_key is None:
         primary_key = lambda task: 0
-    ALGORITHMS[name] = SchedulingAlgorithm(name, primary_key, selector, tick_event, edit_signature)
+    ALGORITHMS[name] = SchedulingAlgorithm(name, primary_key, selector, tick_event, edit_signature,
+                                           utilization_limit)
+
+
+# Pasta dos arquivos de algoritmo (src/algorithms, ao lado de src/core).
+ALGORITHMS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "algorithms")
+
+# Avisos sobre arquivos de algoritmo que não puderam ser carregados (o programa mostra ao iniciar).
+LOAD_WARNINGS = []
+
+
+# Carrega um arquivo de algoritmo e registra o que ele define (NAME, priority, select...).
+def load_algorithm_file(path):
+    module_name = "algorithm_" + os.path.splitext(os.path.basename(path))[0]
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if not hasattr(module, "NAME"):
+        raise ValueError("falta definir NAME (a abreviação do algoritmo)")
+    register_algorithm(module.NAME,
+                       primary_key=getattr(module, "priority", None),
+                       selector=getattr(module, "select", None),
+                       tick_event=getattr(module, "tick_event", None),
+                       edit_signature=getattr(module, "edit_signature", None),
+                       utilization_limit=getattr(module, "utilization_limit", None))
+
+
+# Carrega todos os arquivos .py da pasta, em ordem alfabética. Arquivos que começam com "_"
+# são ignorados. Um arquivo com erro é pulado e o motivo vai para LOAD_WARNINGS.
+def load_algorithms(folder=ALGORITHMS_DIR):
+    if not os.path.isdir(folder):
+        LOAD_WARNINGS.append(f"Pasta de algoritmos não encontrada: {folder}")
+        return
+    for file_name in sorted(os.listdir(folder)):
+        if not file_name.endswith(".py") or file_name.startswith("_"):
+            continue
+        try:
+            load_algorithm_file(os.path.join(folder, file_name))
+        except Exception as error:
+            LOAD_WARNINGS.append(f"Algoritmo {file_name} ignorado: {error}")
 
 
 # Lista as abreviações dos algoritmos cadastrados.
@@ -126,9 +174,5 @@ def choose_task(tasks, algorithm, rng=None, state=None):
     return chosen
 
 
-# Algoritmos disponíveis. Menor nota = maior prioridade.
-#   RM:  ganha quem tem o menor período (ver TCB.rate_period para aperiódicas/esporádicas)
-#   EDF: ganha quem tem o prazo absoluto mais próximo
-# Para incluir outro algoritmo, basta acrescentar uma linha aqui.
-register_algorithm('RM', lambda task: task.rate_period)
-register_algorithm('EDF', lambda task: task.absolute_deadline)
+# Registra os algoritmos da pasta src/algorithms ao importar este módulo.
+load_algorithms()

@@ -8,6 +8,7 @@
 # O programa tem duas partes separadas:
 #   core/  a simulação (não sabe nada de janelas nem de desenho)
 #   gui/   a janela e o gráfico de Gantt (não sabe nada de como a simulação funciona)
+#   algorithms/  um arquivo .py por algoritmo de escalonamento (basta acrescentar um arquivo)
 # Este arquivo só liga uma parte na outra.
 
 import argparse
@@ -22,6 +23,7 @@ BASE_DIR = os.path.dirname(SRC_DIR)
 sys.path.insert(0, os.path.join(SRC_DIR, 'core'))
 
 from simulator import Simulator
+from choose_task import LOAD_WARNINGS
 from gui.window import run_gui
 from gui.gantt import build_gantt
 from gui.svg_export import save_svg
@@ -76,6 +78,10 @@ def main(argv=None):
                         help='Não recusar tarefas que reprovam no teste de escalonabilidade (só avisar)')
     args = parser.parse_args(argv)
     output_dir = os.path.abspath(args.output_dir)
+
+    # Arquivos de algoritmo com erro (src/algorithms) são pulados; avisa no terminal.
+    for warning in LOAD_WARNINGS:
+        print(f"Aviso: {warning}", file=sys.stderr)
 
     if not args.console:
         run_gui(Simulator(not args.sem_recusa), args.config, output_dir)

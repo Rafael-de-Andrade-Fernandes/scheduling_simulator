@@ -1,5 +1,6 @@
 """Teste de escalonabilidade (projeto B, item 3), feito antes de aceitar uma tarefa no sistema."""
-# O teste usa a utilização do processador (seção 2.4 do capítulo):
+# O teste usa a utilização do processador (seção 2.4 do capítulo). O limite para 1 CPU vem
+# da função utilization_limit(n) do arquivo do algoritmo (src/algorithms/):
 #   RM   U <= n (2^(1/n) - 1)      (condição suficiente; n = tarefas que contam)
 #   EDF  U <= 1                    (necessária e suficiente quando prazo = período)
 # Com m processadores, o limite é multiplicado por m (U <= m x limite). Essa extensão é uma
@@ -16,8 +17,10 @@
 # Com Deferrable Server no RM, vale também a condição da equação [19] do capítulo:
 #   Up <= ln((Uds + 2) / (2 Uds + 1)), com Up e Uds divididos por m.
 #
-# Um algoritmo sem teste conhecido (incluído no registro de choose_task.py) é sempre aprovado.
+# Um algoritmo sem utilization_limit no seu arquivo não tem teste conhecido: é sempre aprovado.
 import math
+
+from choose_task import get_algorithm
 
 from task_fields import server_type_of, period_kind, PERIODIC, SPORADIC, BACKGROUND, DEFERRABLE
 
@@ -38,13 +41,6 @@ def load_of(task, with_servers=True):
     if kind is not None:
         return task.duration / task.period
     return task.duration / min(task.period, task.deadline)
-
-
-# Limite de utilização do RM para n tarefas em 1 processador (equação [2] do capítulo).
-def rm_bound(n):
-    if n == 0:
-        return 1.0
-    return n * (2 ** (1 / n) - 1)
 
 
 # Resultado de um teste (como uma struct em C).
@@ -68,14 +64,11 @@ def check(tasks, algorithm, num_cpus, with_servers=None):
     counted = [task for task in tasks if load_of(task, with_servers) > 0]
     total = sum(load_of(task, with_servers) for task in counted)
 
-    if algorithm == "RM":
-        one_cpu = rm_bound(len(counted))
-        rule = f"RM, n={len(counted)}"
-    elif algorithm == "EDF":
-        one_cpu = 1.0
-        rule = "EDF"
-    else:
+    policy = get_algorithm(algorithm)
+    if policy.utilization_limit is None:
         return TestResult(True, total, float("inf"), f"no known test for {algorithm}: accepted")
+    one_cpu = policy.utilization_limit(len(counted))
+    rule = f"{algorithm}, n={len(counted)}"
 
     limit = num_cpus * one_cpu
     ok = total <= limit + EPSILON
