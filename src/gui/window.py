@@ -482,11 +482,12 @@ class SimulatorWindow:
         for s in self.shapes:
             if s.kind == "rect":
                 self.canvas.create_rectangle(s.x1, s.y1, s.x2, s.y2, fill=s.fill, outline=s.outline,
-                                             stipple="gray25" if s.pattern == "dots" else "",
+                                             width=s.width, stipple="gray25" if s.pattern == "dots" else "",
                                              tags=tags_for(s))
 
             elif s.kind == "line":
-                self.canvas.create_line(s.x1, s.y1, s.x2, s.y2, fill=s.outline, width=s.width)
+                self.canvas.create_line(s.x1, s.y1, s.x2, s.y2, fill=s.outline, width=s.width,
+                                        tags=tags_for(s))
 
             elif s.kind == "polygon":
                 self.canvas.create_polygon(s.points, fill=s.fill, outline=s.outline)

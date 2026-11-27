@@ -23,6 +23,10 @@ class TaskInfo:
         self.deadline = task.deadline
         self.events = list(task.events)
         self.removed_tick = None
+        # Para o gráfico: tipo da tarefa ("periodic", "aperiodic" ou "sporadic") e tipo de
+        # servidor ("BS", "PS", "DS", "SS" ou None). Nenhum dos dois muda durante a simulação.
+        self.kind = task.kind
+        self.server_type = task.server_type
 
 
 # Reconfiguração feita no instante atual, identificada no gráfico por S#.

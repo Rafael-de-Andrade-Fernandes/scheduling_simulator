@@ -18,7 +18,7 @@ def save_svg(shapes, width, height, file_path):
         if s.kind == "rect":
             fill = "url(#suspended-dots)" if s.pattern == "dots" else s.fill
             lines.append(f'<rect x="{s.x1}" y="{s.y1}" width="{s.x2 - s.x1}" height="{s.y2 - s.y1}" '
-                         f'fill="{fill}" stroke="{s.outline}"/>')
+                         f'fill="{fill}" stroke="{s.outline}" stroke-width="{s.width}"/>')
 
         elif s.kind == "line":
             lines.append(f'<line x1="{s.x1}" y1="{s.y1}" x2="{s.x2}" y2="{s.y2}" '
