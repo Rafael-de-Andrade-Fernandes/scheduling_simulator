@@ -1,6 +1,6 @@
 """Teste de escalonabilidade (projeto B, item 3), feito antes de aceitar uma tarefa no sistema."""
-# O teste usa a utilização do processador (seção 2.4 do capítulo). O limite para 1 CPU vem
-# da função utilization_limit(n) do arquivo do algoritmo (src/algorithms/):
+# O teste usa a utilização do processador (seção 2.4 do capítulo). Os limites vêm do arquivo
+# do algoritmo (src/algorithms/): utilization_limit(n) é o limite para 1 CPU:
 #   RM   U <= n (2^(1/n) - 1)      (condição suficiente; n = tarefas que contam)
 #   EDF  U <= 1                    (necessária e suficiente quando prazo = período)
 # Com m processadores, o limite é multiplicado por m (U <= m x limite). Essa extensão é uma
@@ -14,12 +14,11 @@
 #   esporádica         0 com servidor (executa dentro da capacidade dele, que já conta);
 #                      sem servidor no sistema, concorre direto: C / min(|P|, D)
 #
-# Com Deferrable Server no RM, vale também a condição da equação [19] do capítulo:
-#   Up <= ln((Uds + 2) / (2 Uds + 1)), com Up e Uds divididos por m.
+# Com Deferrable Server, se o arquivo define deferrable_limit(Uds), vale também
+#   Up <= deferrable_limit(Uds), com Up e Uds divididos por m
+# (no RM é a equação [19] do capítulo: ln((Uds + 2) / (2 Uds + 1))).
 #
 # Um algoritmo sem utilization_limit no seu arquivo não tem teste conhecido: é sempre aprovado.
-import math
-
 from choose_task import get_algorithm
 
 from task_fields import server_type_of, period_kind, PERIODIC, SPORADIC, BACKGROUND, DEFERRABLE
@@ -74,13 +73,14 @@ def check(tasks, algorithm, num_cpus, with_servers=None):
     ok = total <= limit + EPSILON
     text = f"{rule}: U = {total:.3f} {'<=' if ok else '>'} {num_cpus} x {one_cpu:.3f} = {limit:.3f}"
 
+    # Condição extra com Deferrable Server, se o arquivo do algoritmo definir deferrable_limit.
     deferrable = [task for task in counted if server_type_of(task.id) == DEFERRABLE]
-    if algorithm == "RM" and len(deferrable) > 0:
+    if policy.deferrable_limit is not None and len(deferrable) > 0:
         u_ds = sum(load_of(task) for task in deferrable) / num_cpus
         u_p = total / num_cpus - u_ds
-        ds_limit = math.log((u_ds + 2) / (2 * u_ds + 1))
+        ds_limit = policy.deferrable_limit(u_ds)
         ds_ok = u_p <= ds_limit + EPSILON
-        text += f"; with DS: Up = {u_p:.3f} {'<=' if ds_ok else '>'} ln((Uds+2)/(2Uds+1)) = {ds_limit:.3f}"
+        text += f"; with DS: Up = {u_p:.3f} {'<=' if ds_ok else '>'} DS limit {ds_limit:.3f}"
         ok = ok and ds_ok
     return TestResult(ok, total, limit, text)
 

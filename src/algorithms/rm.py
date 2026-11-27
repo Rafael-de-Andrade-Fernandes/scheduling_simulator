@@ -14,9 +14,13 @@
 #   edit_signature(task)        (opcional) dados de uma tarefa que, se editados, mudam a escolha
 #   utilization_limit(n)        (opcional) limite de utilização para n tarefas em 1 CPU, usado
 #                               no teste de escalonabilidade; sem ele, o teste sempre aprova
+#   deferrable_limit(u_ds)      (opcional) com Deferrable Server no sistema, limite para a
+#                               utilização das demais tarefas (Up) dada a do servidor (Uds)
 #
 # Campos úteis da tarefa: period, deadline, arrival, duration, computational_time,
 # absolute_deadline, rate_period (período para o RM, inclusive aperiódica/esporádica).
+
+import math
 
 NAME = "RM"
 
@@ -31,3 +35,8 @@ def utilization_limit(n):
     if n == 0:
         return 1.0
     return n * (2 ** (1 / n) - 1)
+
+
+# Com Deferrable Server: Up <= ln((Uds + 2) / (2 Uds + 1)) (equação [19] do capítulo).
+def deferrable_limit(u_ds):
+    return math.log((u_ds + 2) / (2 * u_ds + 1))

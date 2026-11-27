@@ -14,15 +14,17 @@ import random
 #   edit_signature (opcional) resumo dos dados que uma edição pode mudar na decisão
 #   utilization_limit (opcional) limite de utilização para n tarefas em 1 CPU (teste de
 #                  escalonabilidade); None = algoritmo sem teste conhecido
+#   deferrable_limit (opcional) limite de Up em função de Uds quando há Deferrable Server
 class SchedulingAlgorithm:
     def __init__(self, name, primary_key, selector=None, tick_event=None, edit_signature=None,
-                 utilization_limit=None):
+                 utilization_limit=None, deferrable_limit=None):
         self.name = name
         self.primary_key = primary_key
         self.selector = selector
         self.tick_event = tick_event
         self.edit_signature = edit_signature
         self.utilization_limit = utilization_limit
+        self.deferrable_limit = deferrable_limit
 
     # Resume os dados que uma edição pode alterar na escolha desta política.
     def priority_signature(self, task):
@@ -45,19 +47,19 @@ ALGORITHMS = {}
 
 # Acrescenta um algoritmo na tabela (sem mexer no relógio, no estado ou no carregador).
 def register_algorithm(name, primary_key=None, selector=None, tick_event=None, edit_signature=None,
-                       utilization_limit=None):
+                       utilization_limit=None, deferrable_limit=None):
     name = str(name).strip().upper()
     if not name or not name.isalnum() or not (callable(primary_key) or callable(selector)):
         raise ValueError("O algoritmo precisa de abreviação alfanumérica e função de prioridade.")
     if name in ALGORITHMS:
         raise ValueError(f"O algoritmo {name} já está registrado.")
-    for function in (selector, tick_event, edit_signature, utilization_limit):
+    for function in (selector, tick_event, edit_signature, utilization_limit, deferrable_limit):
         if function is not None and not callable(function):
             raise ValueError("Os pontos de extensão do algoritmo precisam ser funções.")
     if primary_key is None:
         primary_key = lambda task: 0
     ALGORITHMS[name] = SchedulingAlgorithm(name, primary_key, selector, tick_event, edit_signature,
-                                           utilization_limit)
+                                           utilization_limit, deferrable_limit)
 
 
 # Pasta dos arquivos de algoritmo (src/algorithms, ao lado de src/core).
@@ -80,7 +82,8 @@ def load_algorithm_file(path):
                        selector=getattr(module, "select", None),
                        tick_event=getattr(module, "tick_event", None),
                        edit_signature=getattr(module, "edit_signature", None),
-                       utilization_limit=getattr(module, "utilization_limit", None))
+                       utilization_limit=getattr(module, "utilization_limit", None),
+                       deferrable_limit=getattr(module, "deferrable_limit", None))
 
 
 # Carrega todos os arquivos .py da pasta, em ordem alfabética. Arquivos que começam com "_"
