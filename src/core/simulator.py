@@ -91,7 +91,9 @@ def release_arrivals(state):
                 state.change_state(task, READY)
                 state.reschedule_needed = True
             else:
+                # Na fila, ela pode ganhar uma CPU livre por um servidor que já está executando.
                 state.change_state(task, QUEUED)
+                state.reschedule_needed = True
             state.result.events.append(Event("arrival", state.tick, task.id, task.instance_number))
             state.enqueue_next_instance(task)
             state.log.append(f"Task {task.id}({task.instance_number}) has arrived at tick {state.tick}.")
@@ -120,15 +122,21 @@ def schedule_if_needed(state):
         state.reschedule_needed = True
     if state.reschedule_needed:
         state.reschedule_needed = False
-        if len(state.tasks_in(READY)) > 0:
+        if state.has_waiting_work():
             schedule(state)
 
 
 # Escolhe as instâncias que devem executar (uma por CPU, no máximo) e aplica as trocas.
+#
+# Disputam as CPUs as tarefas comuns (periódicas e aperiódicas sem servidor no sistema) e os
+# servidores. Um servidor pode ganhar várias CPUs, uma para cada aperiódica que atende, até o
+# limite da sua capacidade (servers.parallel_limit). Quem vai para a CPU é a aperiódica; o
+# servidor só empresta a ela a sua prioridade.
 def schedule(state):
     state.log.append(f"A specific event triggered the scheduler in tick {state.tick}.")
-    previously_running = tuple(state.tasks_in(RUNNING))
+    previously_running = tuple(task for task in state.tasks_in(RUNNING) if task.server_type is None)
     candidates = state.tasks_in(READY) + state.tasks_in(RUNNING)
+    num_cpus = len(state.processors_list)
 
     # O gerador de números aleatórios faz parte do estado: voltar e avançar
     # de novo repete exatamente os mesmos sorteios.
@@ -136,32 +144,52 @@ def schedule(state):
     rng.setstate(state.random_state)
     draws.clear()
 
-    # Servidores de background só usam CPU que sobrar (prioridade abaixo de todas).
-    background = [task for task in candidates if task.server_type == BACKGROUND]
-    candidates = [task for task in candidates if task.server_type != BACKGROUND]
+    # Tarefas comuns (as aperiódicas que um servidor atende não disputam sozinhas).
+    regular = [task for task in candidates if task.server_type is None and state.server_of(task) is None]
+    # Servidores na disputa. Os de background só usam CPU que sobrar (prioridade abaixo de todas).
+    competing = [task for task in candidates if task.server_type is not None]
+    background = [task for task in competing if task.server_type == BACKGROUND]
+    competing = [task for task in competing if task.server_type != BACKGROUND]
 
-    # Um servidor que ainda não atende ninguém só ocupa CPU se sobrar aperiódica na fila
-    # para ele (senão a CPU ficaria parada enquanto outra tarefa espera).
-    jobs_left = len(state.tasks_in(QUEUED))
+    # Para cada servidor: quantas CPUs ainda pode ganhar e as aperiódicas dele ainda sem CPU.
+    slots = {}
+    waiting = {}
+    for server in competing + background:
+        slots[server.id] = servers.parallel_limit(server, num_cpus)
+        waiting[server.id] = servers.ordered_jobs(server)
+    queue = servers.aperiodic_queue(state)
+
     selected = []
-    for group in (candidates, background):
-        while len(selected) < len(state.processors_list) and len(group) > 0:
-            chosen = choose_task(group, state.algorithm, rng, state)
-            group.remove(chosen)
-            if chosen.server_type is not None and chosen.serving is None:
-                if jobs_left == 0:
-                    continue
-                jobs_left -= 1
-            selected.append(chosen)
+    chosen_servers = []
+    for group, with_regular in ((competing, True), (background, False)):
+        while len(selected) < num_cpus:
+            # Um servidor só entra se ainda tem vaga e aperiódica para pôr na CPU
+            # (senão a CPU ficaria parada enquanto outra tarefa espera).
+            pool = regular if with_regular else []
+            pool = pool + [server for server in group
+                           if slots[server.id] > 0 and (len(waiting[server.id]) > 0 or len(queue) > 0)]
+            if len(pool) == 0:
+                break
+            chosen = choose_task(pool, state.algorithm, rng, state)
+            if chosen.server_type is None:
+                regular.remove(chosen)
+                selected.append(chosen)
+                continue
+            # O servidor ganhou uma CPU: vai para ela uma aperiódica que ele já atende ou,
+            # se não houver, a da frente da fila (ordem: ver servers.aperiodic_queue).
+            slots[chosen.id] -= 1
+            if len(waiting[chosen.id]) > 0:
+                job = waiting[chosen.id].pop(0)
+            else:
+                job = queue.pop(0)
+                servers.take_job(state, chosen, job)
+            selected.append(job)
+            if chosen not in chosen_servers:
+                chosen_servers.append(chosen)
     state.random_state = rng.getstate()
 
-    # Os servidores escolhidos já pegam a aperiódica, na ordem de prioridade (o mais
-    # prioritário recebe a da frente da fila; ver servers.aperiodic_queue).
-    for task in selected:
-        if task.server_type is not None and task.serving is None:
-            servers.take_next_job(state, task)
-
-    record_draws(state, selected, previously_running)
+    running_servers = tuple(task for task in state.tasks_in(RUNNING) if task.server_type is not None)
+    record_draws(state, selected + chosen_servers, previously_running + running_servers)
 
     # Se a escolha é a mesma de antes, não mexe nas filas nem nas CPUs.
     if set(selected) == set(previously_running):
@@ -177,19 +205,27 @@ def record_draws(state, selected, previously_running):
 
 
 # Tira da CPU quem perdeu a vaga, coloca para executar quem ganhou e liga tarefas às CPUs.
+# A aperiódica de um servidor que perde a CPU continua com ele ("Em atendimento").
 def apply_selection(state, selected, previously_running):
     for task in previously_running:
         if task not in selected:
-            state.change_state(task, READY)
+            if state.server_of(task) is not None:
+                state.change_state(task, BOUND)
+            else:
+                state.change_state(task, READY)
     for task in selected:
         if task not in previously_running:
             state.change_state(task, RUNNING)
-    pair_cpus_tasks(state.tasks_in(RUNNING), state.processors_list)
+    # Os servidores não ocupam CPU: só as tarefas e as aperiódicas que eles atendem.
+    on_cpus = [task for task in state.tasks_in(RUNNING) if task.server_type is None]
+    pair_cpus_tasks(on_cpus, state.processors_list)
+    for server in servers.servers_in(state):
+        servers.update_running_label(state, server)
 
 
 # Passo 4: cada CPU executa 1 tick. Devolve duas linhas, uma posição por CPU:
 #   tick_row    a instância que executou (None = CPU parada)
-#   server_row  o servidor que estava na CPU (None = não era um servidor)
+#   server_row  o servidor que emprestou a CPU à aperiódica (None = não era um servidor)
 def execute_tick(state):
     tick_row = []
     server_row = []
@@ -201,9 +237,10 @@ def execute_tick(state):
             continue
 
         task = cpu.task_running
-        if task.server_type is not None:
-            tick_row.append(execute_server(state, cpu, task))
-            server_row.append((task.id, task.instance_number))
+        server = state.server_of(task)
+        if server is not None:
+            tick_row.append(execute_served_job(state, cpu, server, task))
+            server_row.append((server.id, server.instance_number))
             continue
         server_row.append(None)
         tick_row.append((task.id, task.instance_number))
@@ -215,13 +252,9 @@ def execute_tick(state):
     return tick_row, server_row
 
 
-# Um servidor na CPU executa 1 tick da aperiódica que atende. Devolve o que a CPU executou.
-def execute_server(state, cpu, server):
-    job = servers.serve_one_tick(state, server)
-    if job is None:
-        state.log.append(f"Processor {cpu.id}: server {server.id} has no aperiodic request at tick "
-                         f"{state.tick} -> {state.tick + 1}.")
-        return None
+# Executa 1 tick de uma aperiódica atendida por um servidor. Devolve o que a CPU executou.
+def execute_served_job(state, cpu, server, job):
+    servers.serve_one_tick(state, server, job)
     state.log.append(f"Processor {cpu.id}: Task {job.id}({job.instance_number}) is running on server "
                      f"{server.id} at tick {state.tick} -> {state.tick + 1}.")
     if job.computational_time >= job.duration:
@@ -233,7 +266,7 @@ def execute_server(state, cpu, server):
 def finish_task(state, task):
     state.result.events.append(Event("finish", state.tick + 1, task.id, task.instance_number))
     state.change_state(task, FINISHED)
-    if len(state.tasks_in(READY)) > 0:
+    if state.has_waiting_work():
         state.reschedule_needed = True
     if task.kind == PERIODIC and task.instance_number == SIMULATION_LIMIT:
         state.log.append(f"Task {task.id}({task.instance_number}) has executed {SIMULATION_LIMIT} times and has reached the simulation limit at tick {state.tick} -> {state.tick + 1}.")

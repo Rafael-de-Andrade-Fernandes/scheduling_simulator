@@ -12,7 +12,7 @@ SUSPENDED = "Suspensa"      # chegou, mas foi suspensa manualmente
 FINISHED = "Finalizada"     # terminou de executar
 REMOVED = "Removida"        # foi removida pelo usuário
 QUEUED = "Na fila"          # aperiódica/esporádica que chegou e espera um servidor (fila de aperiódicas)
-BOUND = "Em atendimento"    # aperiódica/esporádica que um servidor tirou da fila (só ele a executa)
+BOUND = "Em atendimento"    # aperiódica/esporádica que um servidor tirou da fila e espera CPU (só ele a executa)
 IDLE = "Ociosa"             # servidor sem capacidade ou sem pedido para atender (não disputa CPU)
 
 
@@ -44,13 +44,13 @@ class TCB:
         self.starts_suspended = False
 
         # 4. Campos de servidor (ver servers.py). Só têm uso quando server_type não é None.
-        #    capacity: capacidade que resta (a máxima é "duration"); serving: aperiódica atendida;
+        #    capacity: capacidade que resta (a máxima é "duration"); serving: aperiódicas atendidas;
         #    period_start/next_replenish: início do período atual e do próximo;
         #    replenishments: reposições agendadas [instante, quantidade] (servidor esporádico);
         #    active_start/consumed: intervalo ativo atual e o consumo nele (servidor esporádico).
         self.server_type = server_type_of(self.id)
         self.capacity = self.duration
-        self.serving = None
+        self.serving = []
         self.period_start = self.arrival
         self.next_replenish = self.arrival
         self.replenishments = []
@@ -113,7 +113,7 @@ class TCB:
         # Servidores nunca são copiados assim (são uma instância só); os campos ficam vazios.
         next_instance.server_type = self.server_type
         next_instance.capacity = self.duration
-        next_instance.serving = None
+        next_instance.serving = []
         next_instance.period_start = arrival
         next_instance.next_replenish = arrival
         next_instance.replenishments = []

@@ -542,11 +542,16 @@ class SimulatorWindow:
 
         cpu = str(info.processor.id) if info.processor else 'nenhuma'
         if info.server_type is not None:
-            # Servidor: não tem trabalho próprio; mostra a capacidade e quem ele atende.
+            # Servidor: não tem trabalho próprio; mostra a capacidade e quem ele atende
+            # (cada aperiódica atendida pode estar numa CPU diferente).
             names = {"BS": "Background", "PS": "Polling", "DS": "Deferrable", "SS": "Sporadic"}
             capacity = "sem limite" if info.server_type == "BS" else f"{info.capacity}/{info.duration}"
-            serving = f"{info.serving.id}({info.serving.instance_number})" if info.serving else "nenhuma"
-            lines = (f"Estado: {state_name} | CPU atual: {cpu}\nServidor {names[info.server_type]} | "
+            jobs = []
+            for job in info.serving:
+                where = f" na CPU {job.processor.id}" if job.processor else ""
+                jobs.append(f"{job.id}({job.instance_number}){where}")
+            serving = ", ".join(jobs) if jobs else "nenhuma"
+            lines = (f"Estado: {state_name}\nServidor {names[info.server_type]} | "
                      f"capacidade: {capacity}\nAtendendo: {serving}\n")
         else:
             deadline = "sem prazo" if info.deadline == 0 else info.absolute_deadline

@@ -117,13 +117,26 @@ def assign_lanes(spans, task_id):
     return lanes, len(lane_ends)
 
 
+# Maior número de CPUs que o servidor usou ao mesmo tempo (cada uma vira uma faixa da linha dele).
+def server_lane_count(result, task_id):
+    most = 1
+    for row in result.server_timeline:
+        count = sum(1 for server in row if server is not None and server[0] == task_id)
+        most = max(most, count)
+    return most
+
+
 # Calcula a linha (TaskRow) de cada tarefa, com IDs decrescentes de cima para baixo.
+# A linha de um servidor tem uma faixa para cada CPU que ele usou ao mesmo tempo.
 def build_rows(result):
     spans = find_instance_spans(result)
     rows = {}
     offset = TOP
+    server_ids = [info.id for info in result.tasks if info.server_type is not None]
     for task_id in sorted((info.id for info in result.tasks), key=id_sort_key, reverse=True):
         lanes, lane_count = assign_lanes(spans, task_id)
+        if task_id in server_ids:
+            lane_count = server_lane_count(result, task_id)
         height = ROW_H + max(0, lane_count - 1) * LANE_H
         rows[task_id] = TaskRow(offset, height, lanes)
         offset += height
@@ -298,9 +311,13 @@ def build_task_rows(shapes, result, rows_by_id, color_by_id, kind_by_id):
         for cpu, running in enumerate(result.timeline[tick]):
             if running is not None:
                 add_run_cell(shapes, rows_by_id, color_by_id, kind_by_id, tick, cpu, running)
+        # Um servidor em várias CPUs no mesmo tick ocupa uma faixa por CPU.
+        lane_by_server = {}
         for cpu, server in enumerate(result.server_timeline[tick]):
             if server is not None:
-                add_server_cell(shapes, rows_by_id, color_by_id, tick, server, result.timeline[tick][cpu])
+                lane = lane_by_server.get(server[0], 0)
+                lane_by_server[server[0]] = lane + 1
+                add_server_cell(shapes, rows_by_id, color_by_id, tick, server, result.timeline[tick][cpu], lane)
 
 
 # Pinta uma célula de execução (tarefa, instância) no tick e na CPU indicados.
@@ -319,10 +336,11 @@ def add_run_cell(shapes, rows_by_id, color_by_id, kind_by_id, tick, cpu, running
              label, 8 if row.height > ROW_H else 11, "middle", text_color_for(hex_color), task_id)
 
 
-# Pinta uma célula do servidor: hachurado na cor dele, com o nome da aperiódica atendida.
-def add_server_cell(shapes, rows_by_id, color_by_id, tick, server, job):
+# Pinta uma célula do servidor (na faixa "lane"): hachurado na cor dele, com o nome da
+# aperiódica atendida.
+def add_server_cell(shapes, rows_by_id, color_by_id, tick, server, job, lane):
     task_id = server[0]
-    row_y = rows_by_id[task_id].instance_y(server[1])
+    row_y = rows_by_id[task_id].top + lane * LANE_H
     x = tick_x(tick)
     add_hatched_rect(shapes, x, row_y + BAR_TOP, x + CELL_W, row_y + BAR_BOTTOM,
                      to_css_color(color_by_id[task_id]), task_id)
@@ -505,7 +523,7 @@ def sample_removed(shapes, x, y):
 # Para incluir um item novo, basta acrescentar uma linha.
 LEGEND_ITEMS = [
     (sample_running, "Tarefa executando (cor da tarefa; P# indica o processador usado)"),
-    (sample_server, "Servidor executando (hachurado na cor do servidor; texto = aperiódica atendida)"),
+    (sample_server, "Servidor executando (hachurado; texto = aperiódica atendida; uma faixa por CPU em uso)"),
     (sample_aperiodic, "Aperiódica/esporádica executando (borda grossa), pelo servidor ou direto"),
     (sample_cpu_server, "CPU com servidor: em cima o servidor, embaixo a aperiódica atendida"),
     (sample_ready, "Tarefa na fila de prontos (sem cor)"),

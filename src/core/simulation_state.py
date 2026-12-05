@@ -74,10 +74,11 @@ class simulation_state:
     # Muda o estado de uma instância. É o único lugar que faz isso.
     # Ao sair de uma CPU (qualquer mudança de estado), libera a CPU que ela ocupava.
     # Instâncias que terminam ou são removidas saem de all_tasks (ver finished_tasks e removed_tasks).
-    # Uma aperiódica que deixa de estar "Em atendimento" também é solta pelo seu servidor.
+    # Uma aperiódica atendida por um servidor fica com ele enquanto alterna entre "Em
+    # atendimento" e "Executando"; indo para qualquer outro estado, o servidor a solta.
     def change_state(self, task, new_state):
         self.release_cpu(task)
-        if task.state == BOUND and new_state != BOUND:
+        if task.state in (BOUND, RUNNING) and new_state not in (BOUND, RUNNING):
             self.unbind(task)
         task.state = new_state
         task.state_order = self.next_order
@@ -101,9 +102,31 @@ class simulation_state:
 
     # Desliga a ligação entre uma aperiódica e o servidor que a atendia.
     def unbind(self, job):
+        server = self.server_of(job)
+        if server is not None:
+            server.serving.remove(job)
+
+    # Servidor que atende a aperiódica (None se nenhum a atende).
+    def server_of(self, job):
+        if job.server_type is not None or job.kind == "periodic":
+            return None
         for server in self.all_tasks:
-            if server.serving is job:
-                server.serving = None
+            if job in server.serving:
+                return server
+        return None
+
+    # Diz se há alguém esperando por CPU: tarefa Pronta, ou aperiódica (já atendida ou na
+    # fila) com algum servidor disputando CPU (um servidor sem capacidade não disputa).
+    def has_waiting_work(self):
+        if len(self.tasks_in(READY)) > 0:
+            return True
+        for job in self.tasks_in(BOUND):
+            server = self.server_of(job)
+            if server is not None and server.state in (READY, RUNNING):
+                return True
+        if len(self.tasks_in(QUEUED)) == 0:
+            return False
+        return any(task.server_type is not None and task.state in (READY, RUNNING) for task in self.all_tasks)
 
     # Diz se existe algum servidor no sistema (mesmo que ainda não tenha chegado).
     def has_servers(self):

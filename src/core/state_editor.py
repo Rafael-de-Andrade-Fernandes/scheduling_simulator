@@ -3,10 +3,11 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 from processor import processor
-from TCB import TCB, NEW, READY, RUNNING, SUSPENDED, FINISHED, REMOVED, QUEUED, make_instances
+from TCB import TCB, NEW, READY, RUNNING, SUSPENDED, FINISHED, REMOVED, QUEUED, BOUND, make_instances
 from simulation_result import Event, TaskInfo, SystemEvent
 from choose_task import get_algorithm, normalize_algorithm
 from schedulability import check_state
+import servers
 from task_fields import TASK_FIELDS, PERIODIC, BACKGROUND, positive_integer, validate_changes, normalize_task_id, release_gap, server_type_of, absolute_deadline_of
 
 # Estados que o usuário pode escolher na interface (REMOVED só é alcançado removendo a tarefa).
@@ -47,6 +48,9 @@ def edit_state(state, algorithm=None, num_cpus=None, task_id=None, changes=None,
         remove_task(edited, remove_task_id)
         descriptions.append(f"tarefa {remove_task_id} removida")
 
+    # Uma edição pode tirar da CPU a aperiódica de um servidor: atualiza o estado mostrado dele.
+    for server in servers.servers_in(edited):
+        servers.update_running_label(edited, server)
     check_schedulability(state, edited, reject_unschedulable)
     edited.reschedule_needed |= edit_requires_rescheduling(state, edited)
     edited.refresh_result()
@@ -83,8 +87,8 @@ def set_algorithm(state, name):
     state.algorithm = value
 
 
-# Muda a quantidade de CPUs. Tarefas que estavam em CPUs removidas voltam para a fila de prontos.
-# Devolve a nova quantidade.
+# Muda a quantidade de CPUs. Tarefas que estavam em CPUs removidas voltam para a fila de prontos
+# (a aperiódica de um servidor volta a esperar por ele). Devolve a nova quantidade.
 def set_num_cpus(state, value):
     count = positive_integer(value, "Número de processadores")
     if count != len(state.processors_list):
@@ -92,8 +96,9 @@ def set_num_cpus(state, value):
             state.tick, f"Processadores: {len(state.processors_list)} → {count}"))
 
     for cpu in state.processors_list[count:]:
-        if cpu.task_running is not None:
-            state.change_state(cpu.task_running, READY)
+        task = cpu.task_running
+        if task is not None:
+            state.change_state(task, BOUND if state.server_of(task) is not None else READY)
     state.processors_list = state.processors_list[:count]
 
     while len(state.processors_list) < count:
@@ -102,9 +107,9 @@ def set_num_cpus(state, value):
 
 
 # Diz se a edição pode mudar quem deve executar (e portanto exige chamar o algoritmo).
-# Sem tarefas prontas não há alternativa a despachar nem a preemptar.
+# Sem ninguém esperando CPU não há alternativa a despachar nem a preemptar.
 def edit_requires_rescheduling(before, after):
-    if len(after.tasks_in(READY)) == 0:
+    if not after.has_waiting_work():
         return False
     if before.algorithm != after.algorithm:
         return True
@@ -390,9 +395,9 @@ def remove_task(state, task_id):
         raise ValueError("Selecione uma tarefa existente que ainda não foi removida.")
     cancelled = state.active_instances(task_id)
     for task in cancelled:
-        # Um servidor removido devolve à fila a aperiódica que atendia.
-        if task.serving is not None:
-            state.change_state(task.serving, QUEUED)
+        # Um servidor removido devolve à fila as aperiódicas que atendia.
+        for job in list(task.serving):
+            state.change_state(job, QUEUED)
         state.change_state(task, REMOVED)
     state.info_of(task_id).removed_tick = state.tick
     # Sem nenhum servidor restante, as aperiódicas que esperavam na fila passam a concorrer

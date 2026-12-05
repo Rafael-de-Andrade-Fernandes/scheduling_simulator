@@ -1,22 +1,32 @@
 """Servidores de tarefas aperiódicas (projeto B, item 2): Background, Polling, Deferrable e Sporadic."""
 # Um servidor é uma tarefa periódica especial, indicada pelo prefixo do ID (BSxx, PSxx, DSxx ou
-# SSxx). Ele não tem trabalho próprio: quando ganha uma CPU, executa a aperiódica (ou esporádica)
-# da frente da fila de aperiódicas (ordem da fila: ver abaixo, seção 2.8.2 do capítulo). A
-# aperiódica sai da fila e passa a "Em atendimento": fica só com esse servidor até terminar,
-# mesmo que ele perca a CPU ou a capacidade (item 2.2 do projeto B).
+# SSxx). Ele não tem trabalho próprio: é uma reserva de capacidade com uma prioridade. Ele tira
+# aperiódicas (ou esporádicas) da frente da fila de aperiódicas (ordem da fila: ver abaixo,
+# seção 2.8.2 do capítulo). A aperiódica sai da fila e passa a "Em atendimento": fica só com
+# esse servidor até terminar, mesmo que perca a CPU ou que a capacidade acabe (item 2.2).
+#
+# Várias CPUs (orientação do professor): o servidor não fica preso a uma CPU. Cada aperiódica
+# que ele atende ocupa a sua própria CPU, disputando-a com a prioridade do servidor (período
+# no RM, prazo no EDF). Assim um servidor pode executar várias aperiódicas ao mesmo tempo:
+#   BS        usa todas as CPUs que sobrarem, sem limite (não tem capacidade).
+#   PS/DS/SS  a capacidade é global, por servidor: cada CPU que executa uma aperiódica dele
+#             gasta 1 unidade por tick. Com capacidade k, no máximo k aperiódicas dele executam
+#             no mesmo tick (1 tick = 1 unidade de tempo: a capacidade nunca fica negativa).
 #
 # Um servidor é UMA instância só (não cria cópias a cada período). Os campos dele no TCB:
 #   duration        capacidade máxima C (ticks de execução por período)
 #   period          período P de reposição da capacidade
 #   deadline        prazo relativo: só serve para o EDF dar uma prioridade ao servidor
 #   capacity        capacidade que ainda resta
-#   serving         aperiódica que ele está atendendo (ou None)
+#   serving         lista das aperiódicas que ele atende ("Em atendimento" ou "Executando")
 #   period_start    início do período atual; next_replenish: início do próximo
 #   replenishments  (só SS) reposições agendadas: lista de [instante, quantidade]
 #   active_start    (só SS) início do intervalo ativo atual; consumed: consumo nesse intervalo
+#                   (somando todas as CPUs)
 #
 # Estados do servidor: Nova (antes do ingresso), Ociosa (sem capacidade ou sem pedido: não
-# disputa CPU), Pronta (disputa CPU com as periódicas) e Executando.
+# disputa CPU), Pronta (disputa CPU) e Executando (alguma aperiódica dele está numa CPU).
+# O servidor nunca fica ligado a uma CPU: quem fica na CPU é a aperiódica.
 #
 # Regras de cada tipo (seção 2.8.1 do capítulo):
 #   BS  usa só CPU que sobrou (prioridade mais baixa que qualquer tarefa); não tem capacidade.
@@ -43,9 +53,38 @@ def servers_in(state):
     return [task for task in state.all_tasks if task.server_type is not None]
 
 
-# Diz se o servidor tem algo para atender: a aperiódica que já pegou ou alguma na fila.
+# Diz se o servidor tem algo para atender: alguma aperiódica que já pegou ou alguma na fila.
 def has_demand(state, server):
-    return server.serving is not None or len(state.tasks_in(QUEUED)) > 0
+    return len(server.serving) > 0 or len(state.tasks_in(QUEUED)) > 0
+
+
+# Aperiódicas do servidor que estão numa CPU neste momento.
+def running_jobs(server):
+    return [job for job in server.serving if job.state == RUNNING]
+
+
+# Diz se o servidor está disputando CPU (Pronta ou Executando).
+def is_competing(server):
+    return server.state == READY or server.state == RUNNING
+
+
+# Ordem de preferência entre as aperiódicas de um mesmo servidor: a mesma da fila (EDF para
+# quem tem prazo, depois ordem de chegada).
+def job_order(job):
+    return (job.absolute_deadline, job.arrival, job.instance_number, job.id)
+
+
+# Aperiódicas que o servidor já atende, na ordem em que devem receber CPU: primeiro as que
+# já estão executando (para não trocar à toa), depois as demais na ordem da fila.
+def ordered_jobs(server):
+    return sorted(server.serving, key=lambda job: (job.state != RUNNING,) + job_order(job))
+
+
+# Quantas aperiódicas do servidor podem executar ao mesmo tempo neste tick.
+def parallel_limit(server, num_cpus):
+    if server.server_type == BACKGROUND:
+        return num_cpus
+    return server.capacity
 
 
 # Diz se ainda existe (ou vai existir) alguma aperiódica/esporádica para atender.
@@ -119,7 +158,9 @@ def replenish(state, server):
                                  f"{state.tick} (now {server.capacity}).")
 
 
-# Põe o servidor para disputar CPU (Pronta) ou o tira da disputa (Ociosa).
+# Põe o servidor para disputar CPU (Pronta) ou o tira da disputa (Ociosa). Sem poder atender,
+# as aperiódicas dele que estavam em CPUs saem delas e esperam por ele ("Em atendimento").
+# Se a capacidade não dá para todas as que estão executando, as excedentes também saem.
 def update_server_state(state, server):
     able = can_serve(state, server)
     if able and server.state == IDLE:
@@ -128,12 +169,30 @@ def update_server_state(state, server):
         if server.server_type == SPORADIC_SERVER and server.active_start is None:
             server.active_start = state.tick
             server.consumed = 0
-    elif not able and (server.state == READY or server.state == RUNNING):
-        if server.state == RUNNING:
+    elif not able and is_competing(server):
+        for job in running_jobs(server):
+            state.change_state(job, BOUND)
             state.reschedule_needed = True
         state.change_state(server, IDLE)
         if server.server_type == SPORADIC_SERVER:
             end_active_interval(state, server)
+
+    if able and server.server_type != BACKGROUND:
+        running = sorted(running_jobs(server), key=job_order)
+        for job in running[server.capacity:]:
+            state.change_state(job, BOUND)
+            state.reschedule_needed = True
+    update_running_label(state, server)
+
+
+# Estado mostrado do servidor que disputa CPU: Executando se alguma aperiódica dele está
+# numa CPU, senão Pronta.
+def update_running_label(state, server):
+    if not is_competing(server):
+        return
+    wanted = RUNNING if len(running_jobs(server)) > 0 else READY
+    if server.state != wanted:
+        state.change_state(server, wanted)
 
 
 # Servidor esporádico: fecha o intervalo ativo e agenda a reposição do que foi consumido nele.
@@ -155,31 +214,19 @@ def aperiodic_queue(state):
     return queue
 
 
-# O servidor tira da fila de aperiódicas a da frente e passa a atendê-la.
-# Não faz nada se a fila estiver vazia.
-def take_next_job(state, server):
-    queue = aperiodic_queue(state)
-    if len(queue) == 0:
-        return
-    job = queue[0]
+# O servidor tira a aperiódica da fila e passa a atendê-la (ela fica só com ele).
+def take_job(state, server, job):
     state.change_state(job, BOUND)
-    server.serving = job
+    server.serving.append(job)
     state.log.append(f"Server {server.id} takes {job.id}({job.instance_number}) from the aperiodic queue "
                      f"at tick {state.tick}.")
 
 
-# O servidor, que está numa CPU, executa 1 tick da aperiódica que atende (pegando a da
-# frente da fila se ainda não tiver uma). Devolve a aperiódica executada, ou None se não
-# havia nenhuma para atender.
-def serve_one_tick(state, server):
-    if server.serving is None:
-        take_next_job(state, server)
-    if server.serving is None:
-        return None
-    job = server.serving
+# Executa 1 tick de uma aperiódica do servidor (ela já está numa CPU): gasta 1 unidade da
+# capacidade global do servidor (o BS não tem capacidade).
+def serve_one_tick(state, server, job):
     job.computational_time += 1
     if server.server_type != BACKGROUND:
         server.capacity -= 1
     if server.server_type == SPORADIC_SERVER:
         server.consumed += 1
-    return job
