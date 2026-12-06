@@ -45,12 +45,14 @@ class TCB:
 
         # 4. Campos de servidor (ver servers.py). Só têm uso quando server_type não é None.
         #    capacity: capacidade que resta (a máxima é "duration"); serving: aperiódicas atendidas;
+        #    running_on: CPUs ocupadas e a instância que o servidor executa em cada uma;
         #    period_start/next_replenish: início do período atual e do próximo;
         #    replenishments: reposições agendadas [instante, quantidade] (servidor esporádico);
         #    active_start/consumed: intervalo ativo atual e o consumo nele (servidor esporádico).
         self.server_type = server_type_of(self.id)
         self.capacity = self.duration
         self.serving = []
+        self.running_on = {}
         self.period_start = self.arrival
         self.next_replenish = self.arrival
         self.replenishments = []
@@ -114,6 +116,7 @@ class TCB:
         next_instance.server_type = self.server_type
         next_instance.capacity = self.duration
         next_instance.serving = []
+        next_instance.running_on = {}
         next_instance.period_start = arrival
         next_instance.next_replenish = arrival
         next_instance.replenishments = []

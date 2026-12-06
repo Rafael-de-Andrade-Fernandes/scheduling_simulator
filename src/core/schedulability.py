@@ -85,28 +85,43 @@ def check(tasks, algorithm, num_cpus, with_servers=None):
     return TestResult(ok, total, limit, text)
 
 
-# Admissão das tarefas do arquivo, na ordem em que aparecem: cada uma só entra se o sistema
-# com ela passar no teste. Se "reject" for falso, a tarefa reprovada entra mesmo assim (com
-# aviso). Devolve (tarefas aceitas, mensagens das recusadas). Tudo vai para o log.
+# Avalia as definições na ordem do arquivo para um cenário com ou sem servidores.
+def test_in_order(tasks, algorithm, num_cpus, reject, with_servers):
+    accepted = []
+    results = {}
+    for task in tasks:
+        result = None
+        if load_of(task, with_servers) > 0:
+            result = check(accepted + [task], algorithm, num_cpus, with_servers)
+        results[task.id] = result
+        if result is None or result.ok or not reject:
+            accepted.append(task)
+    return accepted, results
+
+
+# Um servidor admitido já inclui o custo das esporádicas que atende. Se todos os
+# servidores forem recusados, reavalia as demais tarefas como concorrentes diretas.
 def admit_tasks(tasks, algorithm, num_cpus, log, reject):
     log.append("=== SCHEDULABILITY TEST ===")
-    accepted = []
-    rejected = []
     with_servers = any(server_type_of(task.id) is not None for task in tasks)
+    accepted, results = test_in_order(tasks, algorithm, num_cpus, reject, with_servers)
+    if with_servers and not any(server_type_of(task.id) is not None for task in accepted):
+        # Preserva as recusas dos servidores e a ordem relativa das demais definições.
+        direct_tasks = [task for task in tasks if server_type_of(task.id) is None]
+        accepted, direct_results = test_in_order(direct_tasks, algorithm, num_cpus, reject, False)
+        results.update(direct_results)
+
+    rejected = []
     for task in tasks:
-        if load_of(task, with_servers) == 0:
-            accepted.append(task)
+        result = results[task.id]
+        if result is None:
             log.append(f"Task {task.id}: accepted (no processor load of its own).")
-            continue
-        result = check(accepted + [task], algorithm, num_cpus, with_servers)
-        if result.ok:
-            accepted.append(task)
+        elif result.ok:
             log.append(f"Task {task.id}: accepted ({result.text}).")
         elif reject:
             rejected.append(f"Tarefa {task.id} recusada: {result.text}")
             log.append(f"Warning: Task {task.id} rejected by the schedulability test ({result.text}).")
         else:
-            accepted.append(task)
             log.append(f"Warning: Task {task.id} fails the schedulability test ({result.text}) "
                        "but was accepted (rejection disabled).")
     return accepted, rejected
