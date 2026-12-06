@@ -2,7 +2,7 @@
 from copy import deepcopy
 from types import SimpleNamespace
 
-from processor import processor
+from simulation_state import processor
 from TCB import TCB, NEW, READY, RUNNING, SUSPENDED, FINISHED, REMOVED, QUEUED, BOUND, make_instances
 from simulation_result import Event, TaskInfo, SystemEvent
 from choose_task import get_algorithm, normalize_algorithm

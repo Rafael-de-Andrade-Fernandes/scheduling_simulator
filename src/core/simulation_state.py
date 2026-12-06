@@ -6,6 +6,47 @@ from simulation_result import SIMULATION_LIMIT
 from global_clock import get_clock
 from choose_task import available_algorithms
 
+# CPU simulada com vínculo bidirecional ao TCB que ocupa o processador.
+class processor:
+    def __init__(self, id):
+        self.id = id
+        self.task_running = None
+
+    @property
+    def current_job(self):
+        occupant = self.task_running
+        if occupant is not None and occupant.server_type is not None:
+            return occupant.running_on[self]
+        return occupant
+
+
+# Cria IDs estáveis de 1 a N para manter a afinidade dos processadores.
+def initialize_processors(num_cpus):
+    processors = []
+    for i in range(num_cpus):
+        cpu = processor(i + 1)
+        processors.append(cpu)
+    return processors
+
+
+# Preserva alocações válidas e ocupa somente CPUs necessárias às novas executantes.
+def pair_cpus_tasks(state, running_tasks):
+    running = set(running_tasks)
+    for cpu in state.processors_list:
+        task = cpu.current_job
+        if task is not None and task not in running:
+            state.release_cpu(task)
+
+    free_cpus = (cpu for cpu in state.processors_list if cpu.task_running is None)
+    for task in running_tasks:
+        if task.processor is not None:
+            continue
+        cpu = next(free_cpus, None)
+        if cpu is None:
+            break
+        state.assign_cpu(cpu, task)
+
+
 # Estados de uma instância que ainda não terminou nem foi removida, na ordem de consulta
 ACTIVE_STATES = (NEW, READY, RUNNING, SUSPENDED, QUEUED, BOUND, IDLE)
 

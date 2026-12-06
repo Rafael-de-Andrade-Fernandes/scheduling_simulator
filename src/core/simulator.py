@@ -1,5 +1,4 @@
 """Relógio em ticks, liberações periódicas e aplicação de decisões por eventos."""
-from utils import initialize_processors, pair_cpus_tasks
 from extract_config import extract_system_parameters, extract_task_list
 from choose_task import choose_task, draws, get_algorithm, normalize_algorithm
 from copy import deepcopy
@@ -10,7 +9,7 @@ from task_fields import BACKGROUND
 import servers
 from schedulability import admit_tasks, check_state
 from task_fields import PERIODIC, APERIODIC
-from simulation_state import simulation_state
+from simulation_state import initialize_processors, pair_cpus_tasks, simulation_state
 from state_editor import edit_state, priorities
 from global_clock import advance_clock, set_clock, reset_clock
 from task_fields import positive_integer, validate_changes
