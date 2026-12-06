@@ -45,6 +45,7 @@
 # com as periódicas pela CPU (orientação do professor). Ver simulator.release_arrivals.
 
 from TCB import NEW, READY, RUNNING, QUEUED, BOUND, IDLE
+from simulation_result import Event
 from task_fields import BACKGROUND, POLLING, DEFERRABLE, SPORADIC_SERVER, PERIODIC
 
 
@@ -123,6 +124,7 @@ def end_of_tick(state):
         if (server.server_type == POLLING and server.capacity > 0 and server.state in (READY, RUNNING)
                 and not has_demand(state, server)):
             server.capacity = 0
+            state.result.events.append(Event("budget_discarded", state.tick + 1, server.id, server.instance_number))
             state.log.append(f"Server {server.id}: no pending aperiodic request at tick {state.tick + 1}; "
                              f"suspended until tick {server.next_replenish}.")
         update_server_state(state, server)
@@ -133,6 +135,7 @@ def end_of_tick(state):
 def replenish(state, server):
     if server.server_type == BACKGROUND:
         return
+    capacity_before = server.capacity
     verbose = aperiodic_work_left(state)
     while server.next_replenish <= state.tick:
         server.period_start = server.next_replenish
@@ -143,6 +146,7 @@ def replenish(state, server):
             server.capacity = server.duration
             if server.server_type == POLLING and not has_demand(state, server):
                 server.capacity = 0
+                state.result.events.append(Event("budget_discarded", state.tick, server.id, server.instance_number))
                 if verbose:
                     state.log.append(f"Server {server.id}: no aperiodic request at activation (tick {state.tick}); "
                                      f"capacity lost until tick {server.next_replenish}.")
@@ -156,6 +160,10 @@ def replenish(state, server):
                 server.replenishments.remove(item)
                 state.log.append(f"Server {server.id}: {item[1]} unit(s) of capacity replenished at tick "
                                  f"{state.tick} (now {server.capacity}).")
+
+    # Reposições simultâneas aparecem como um único marcador no Gantt.
+    if server.capacity > capacity_before:
+        state.result.events.append(Event("budget_replenished", state.tick, server.id, server.instance_number))
 
 
 # Põe o servidor para disputar CPU (Pronta) ou o tira da disputa (Ociosa). Sem poder atender,
@@ -228,5 +236,7 @@ def serve_one_tick(state, server, job):
     job.computational_time += 1
     if server.server_type != BACKGROUND:
         server.capacity -= 1
+        if server.capacity == 0:
+            state.result.events.append(Event("budget_exhausted", state.tick + 1, server.id, server.instance_number))
     if server.server_type == SPORADIC_SERVER:
         server.consumed += 1

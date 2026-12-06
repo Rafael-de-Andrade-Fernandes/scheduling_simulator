@@ -1,6 +1,7 @@
 """Primitivas do Gantt completo, com faixas para instâncias simultâneas."""
 # Gera o gráfico de Gantt como formas primitivas (independente de biblioteca).
 # Consome os dados de 'result' apenas em modo leitura.
+from collections import defaultdict
 import re
 import textwrap
 
@@ -14,12 +15,15 @@ RIGHT = 30          # Margem direita
 MIN_WIDTH = 820     # Inclui a legenda completa mesmo em simulações curtas
 
 # Offsets verticais da barra de execução (relativos a ROW_H)
-BAR_TOP = 18        # Topo da barra (0..BAR_TOP: término / deadline miss)
+BAR_TOP = 18        # Topo da barra (0..BAR_TOP: término / deadline miss / orçamento)
 BAR_BOTTOM = 38     # Base da barra (BAR_BOTTOM..ROW_H: chegada / sorteio)
 
 # Cores
 COLOR_ARRIVAL = "#1565c0"
 COLOR_FINISH = "#2e7d32"
+COLOR_BUDGET_REPLENISHED = "#b8860b"
+COLOR_BUDGET_EXHAUSTED = "#000000"
+COLOR_BUDGET_DISCARDED = "#d32f2f"
 COLOR_MISS = "#d32f2f"
 COLOR_DRAW = "#f9a825"
 COLOR_OFF = "#d0d0d0"
@@ -28,6 +32,12 @@ COLOR_AXIS = "#000000"
 COLOR_TEXT = "#000000"
 COLOR_SUSPENDED = "#000000"
 COLOR_SYSTEM = "#7b1fa2"
+BUDGET_EVENT_COLORS = {
+    "budget_replenished": COLOR_BUDGET_REPLENISHED,
+    "budget_exhausted": COLOR_BUDGET_EXHAUSTED,
+    "budget_discarded": COLOR_BUDGET_DISCARDED,
+}
+BUDGET_ARROW_SPACING = 10
 
 # Projeto B, item 4: servidor e aperiódica/esporádica com desenhos diferentes da barra sólida.
 #   servidor executando           hachurado (listras diagonais na cor do servidor)
@@ -372,7 +382,13 @@ def build_suspended_rows(shapes, result, rows_by_id):
 
 # Desenha as setas, X e losangos dos eventos
 def build_events(shapes, result, rows_by_id):
+    budget_events = defaultdict(dict)
     for event in result.events:
+        if event.kind in BUDGET_EVENT_COLORS:
+            # As chaves preservam a ordem de registro e evitam duas setas iguais no mesmo tick.
+            budget_events[event.task_id, event.tick][event.kind] = None
+            continue
+
         row = rows_by_id[event.task_id]
         row_y = row.instance_y(event.instance)
         x = tick_x(event.tick)
@@ -388,6 +404,14 @@ def build_events(shapes, result, rows_by_id):
             add_diamond(shapes, x + CELL_W / 2, row_y + BAR_BOTTOM + (ROW_H - BAR_BOTTOM) / 2, COLOR_DRAW)
         elif event.kind == 'remove':
             add_cross(shapes, x, row.top + row.height / 2, '#000000')
+
+    # Os eventos de orçamento valem para todo o servidor, mesmo quando há várias faixas de CPU.
+    for (task_id, tick), kinds in budget_events.items():
+        row_y = rows_by_id[task_id].top
+        x = tick_x(tick) - (len(kinds) - 1) * BUDGET_ARROW_SPACING // 2
+        for kind in kinds:
+            add_arrow_down(shapes, x, row_y + 1, row_y + BAR_TOP, BUDGET_EVENT_COLORS[kind])
+            x += BUDGET_ARROW_SPACING
 
 
 # Eixo X com o número de cada tick
@@ -493,6 +517,18 @@ def sample_finish(shapes, x, y):
     add_arrow_down(shapes, x, y - 10, y + 10, COLOR_FINISH)
 
 
+def sample_budget_replenished(shapes, x, y):
+    add_arrow_down(shapes, x, y - 10, y + 10, COLOR_BUDGET_REPLENISHED)
+
+
+def sample_budget_exhausted(shapes, x, y):
+    add_arrow_down(shapes, x, y - 10, y + 10, COLOR_BUDGET_EXHAUSTED)
+
+
+def sample_budget_discarded(shapes, x, y):
+    add_arrow_down(shapes, x, y - 10, y + 10, COLOR_BUDGET_DISCARDED)
+
+
 def sample_miss(shapes, x, y):
     add_cross(shapes, x, y, COLOR_MISS)
 
@@ -530,6 +566,9 @@ LEGEND_ITEMS = [
     (sample_suspended, "Tarefa suspensa (preto pontilhado; marcador à direita = estado atual)"),
     (sample_arrival, "Chegada de uma instância da tarefa"),
     (sample_finish, "Término da execução da instância"),
+    (sample_budget_replenished, "Renovação do orçamento do servidor"),
+    (sample_budget_exhausted, "Esgotamento do orçamento do servidor"),
+    (sample_budget_discarded, "Descarte de saldo por fila vazia"),
     (sample_miss, "Perda de prazo (deadline)"),
     (sample_draw, "Sorteio no desempate (a tarefa escolhida começa a executar)"),
     (sample_off, "Processador desligado (não há tarefa para executar)"),
