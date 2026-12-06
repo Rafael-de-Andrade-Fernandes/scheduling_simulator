@@ -134,11 +134,11 @@ def sort_tie(t1, t2, rng=None):
 # Desempate: usado quando duas tarefas têm a mesma nota no algoritmo.
 def break_tie(t1, t2, rng=None):
     # 1. Tarefa que já está em execução no processador
-    has_proc1 = 1 if t1.processor else 0
-    has_proc2 = 1 if t2.processor else 0
+    has_proc1 = bool(t1.processor or t1.running_on)
+    has_proc2 = bool(t2.processor or t2.running_on)
 
     if has_proc1 != has_proc2:
-        return t1 if has_proc1 > has_proc2 else t2
+        return t1 if has_proc1 else t2
 
     # 2. Menor deadline
     if t1.relative_deadline != t2.relative_deadline:

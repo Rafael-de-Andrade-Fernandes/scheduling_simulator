@@ -19,6 +19,7 @@
 #   deadline        prazo relativo: só serve para o EDF dar uma prioridade ao servidor
 #   capacity        capacidade que ainda resta
 #   serving         lista das aperiódicas que ele atende ("Em atendimento" ou "Executando")
+#   running_on      pedido em execução em cada CPU ocupada pelo servidor
 #   period_start    início do período atual; next_replenish: início do próximo
 #   replenishments  (só SS) reposições agendadas: lista de [instante, quantidade]
 #   active_start    (só SS) início do intervalo ativo atual; consumed: consumo nesse intervalo
@@ -26,7 +27,6 @@
 #
 # Estados do servidor: Nova (antes do ingresso), Ociosa (sem capacidade ou sem pedido: não
 # disputa CPU), Pronta (disputa CPU) e Executando (alguma aperiódica dele está numa CPU).
-# O servidor nunca fica ligado a uma CPU: quem fica na CPU é a aperiódica.
 #
 # Regras de cada tipo (seção 2.8.1 do capítulo):
 #   BS  usa só CPU que sobrou (prioridade mais baixa que qualquer tarefa); não tem capacidade.
@@ -45,6 +45,7 @@
 # com as periódicas pela CPU (orientação do professor). Ver simulator.release_arrivals.
 
 from TCB import NEW, READY, RUNNING, QUEUED, BOUND, IDLE
+from simulation_result import Event
 from task_fields import BACKGROUND, POLLING, DEFERRABLE, SPORADIC_SERVER, PERIODIC
 
 
@@ -60,7 +61,7 @@ def has_demand(state, server):
 
 # Aperiódicas do servidor que estão numa CPU neste momento.
 def running_jobs(server):
-    return [job for job in server.serving if job.state == RUNNING]
+    return list(server.running_on.values())
 
 
 # Diz se o servidor está disputando CPU (Pronta ou Executando).
@@ -68,16 +69,14 @@ def is_competing(server):
     return server.state == READY or server.state == RUNNING
 
 
-# Ordem de preferência entre as aperiódicas de um mesmo servidor: a mesma da fila (EDF para
-# quem tem prazo, depois ordem de chegada).
+# A preferência por manter o pedido em execução só vale quando os prazos empatam.
 def job_order(job):
-    return (job.absolute_deadline, job.arrival, job.instance_number, job.id)
+    return (job.absolute_deadline, job.state != RUNNING, job.arrival, job.instance_number, job.id)
 
 
-# Aperiódicas que o servidor já atende, na ordem em que devem receber CPU: primeiro as que
-# já estão executando (para não trocar à toa), depois as demais na ordem da fila.
+# Aperiódicas vinculadas ao servidor, na ordem em que podem receber CPU.
 def ordered_jobs(server):
-    return sorted(server.serving, key=lambda job: (job.state != RUNNING,) + job_order(job))
+    return sorted(server.serving, key=job_order)
 
 
 # Quantas aperiódicas do servidor podem executar ao mesmo tempo neste tick.
@@ -123,6 +122,7 @@ def end_of_tick(state):
         if (server.server_type == POLLING and server.capacity > 0 and server.state in (READY, RUNNING)
                 and not has_demand(state, server)):
             server.capacity = 0
+            state.result.events.append(Event("budget_discarded", state.tick + 1, server.id, server.instance_number))
             state.log.append(f"Server {server.id}: no pending aperiodic request at tick {state.tick + 1}; "
                              f"suspended until tick {server.next_replenish}.")
         update_server_state(state, server)
@@ -133,6 +133,7 @@ def end_of_tick(state):
 def replenish(state, server):
     if server.server_type == BACKGROUND:
         return
+    capacity_before = server.capacity
     verbose = aperiodic_work_left(state)
     while server.next_replenish <= state.tick:
         server.period_start = server.next_replenish
@@ -143,6 +144,7 @@ def replenish(state, server):
             server.capacity = server.duration
             if server.server_type == POLLING and not has_demand(state, server):
                 server.capacity = 0
+                state.result.events.append(Event("budget_discarded", state.tick, server.id, server.instance_number))
                 if verbose:
                     state.log.append(f"Server {server.id}: no aperiodic request at activation (tick {state.tick}); "
                                      f"capacity lost until tick {server.next_replenish}.")
@@ -156,6 +158,12 @@ def replenish(state, server):
                 server.replenishments.remove(item)
                 state.log.append(f"Server {server.id}: {item[1]} unit(s) of capacity replenished at tick "
                                  f"{state.tick} (now {server.capacity}).")
+
+    # Reposições simultâneas aparecem como um único marcador no Gantt.
+    if server.capacity > capacity_before:
+        state.result.events.append(Event("budget_replenished", state.tick, server.id, server.instance_number))
+        if has_demand(state, server):
+            state.reschedule_needed = True
 
 
 # Põe o servidor para disputar CPU (Pronta) ou o tira da disputa (Ociosa). Sem poder atender,
@@ -228,5 +236,7 @@ def serve_one_tick(state, server, job):
     job.computational_time += 1
     if server.server_type != BACKGROUND:
         server.capacity -= 1
+        if server.capacity == 0:
+            state.result.events.append(Event("budget_exhausted", state.tick + 1, server.id, server.instance_number))
     if server.server_type == SPORADIC_SERVER:
         server.consumed += 1

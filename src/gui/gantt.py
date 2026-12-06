@@ -1,6 +1,7 @@
 """Primitivas do Gantt completo, com faixas para instâncias simultâneas."""
 # Gera o gráfico de Gantt como formas primitivas (independente de biblioteca).
 # Consome os dados de 'result' apenas em modo leitura.
+from collections import defaultdict
 import re
 import textwrap
 
@@ -12,14 +13,18 @@ LEFT = 100          # Margem esquerda (rótulos)
 TOP = 50            # Margem superior (título)
 RIGHT = 30          # Margem direita
 MIN_WIDTH = 820     # Inclui a legenda completa mesmo em simulações curtas
+TASK_LABEL_SIZE = 13
 
 # Offsets verticais da barra de execução (relativos a ROW_H)
-BAR_TOP = 18        # Topo da barra (0..BAR_TOP: término / deadline miss)
+BAR_TOP = 18        # Topo da barra (0..BAR_TOP: término / deadline miss / orçamento)
 BAR_BOTTOM = 38     # Base da barra (BAR_BOTTOM..ROW_H: chegada / sorteio)
 
 # Cores
 COLOR_ARRIVAL = "#1565c0"
 COLOR_FINISH = "#2e7d32"
+COLOR_BUDGET_REPLENISHED = "#b8860b"
+COLOR_BUDGET_EXHAUSTED = "#000000"
+COLOR_BUDGET_DISCARDED = "#d32f2f"
 COLOR_MISS = "#d32f2f"
 COLOR_DRAW = "#f9a825"
 COLOR_OFF = "#d0d0d0"
@@ -28,6 +33,12 @@ COLOR_AXIS = "#000000"
 COLOR_TEXT = "#000000"
 COLOR_SUSPENDED = "#000000"
 COLOR_SYSTEM = "#7b1fa2"
+BUDGET_EVENT_COLORS = {
+    "budget_replenished": COLOR_BUDGET_REPLENISHED,
+    "budget_exhausted": COLOR_BUDGET_EXHAUSTED,
+    "budget_discarded": COLOR_BUDGET_DISCARDED,
+}
+BUDGET_ARROW_SPACING = 10
 
 # Projeto B, item 4: servidor e aperiódica/esporádica com desenhos diferentes da barra sólida.
 #   servidor executando           hachurado (listras diagonais na cor do servidor)
@@ -37,14 +48,6 @@ HATCH_WIDTH = 2       # Espessura das listras
 THICK_BORDER = 3      # Espessura da borda da aperiódica/esporádica
 CPU_ABSENT = "absent"
 LANE_H = ROW_H
-
-
-# Nome mostrado no gráfico: ID só de números vira "T<número>" (ex.: 3 -> T3);
-# ID com letras (ex.: T1, BS01) é mostrado como foi escrito.
-def task_label(task_id):
-    if task_id.isdigit():
-        return "T" + task_id
-    return task_id
 
 
 # Chave de ordenação "natural" dos IDs: T2 vem antes de T10 (compara o número, não o texto).
@@ -298,11 +301,12 @@ def build_row_backgrounds(shapes, result, rows_by_id):
 
 
 # Desenha a grade, os rótulos T1, T2... e as barras de execução de cada tarefa
-def build_task_rows(shapes, result, rows_by_id, color_by_id, kind_by_id):
+def build_task_rows(shapes, result, rows_by_id, info_by_id):
     for task_id in rows_by_id:
         row = rows_by_id[task_id]
         add_line(shapes, LEFT, row.top + row.height, tick_x(result.total_ticks), row.top + row.height, COLOR_GRID)
-        add_text(shapes, LEFT - 10, row.top + row.height / 2, task_label(task_id), 13, "end", COLOR_TEXT, task_id)
+        add_text(shapes, LEFT - 10, row.top + row.height / 2, info_by_id[task_id].display_id,
+                 TASK_LABEL_SIZE, "end", COLOR_TEXT, task_id)
 
     # Barras: para cada tick e cada CPU, pinta a célula da tarefa que executou.
     # Quando a CPU estava com um servidor, a aperiódica atendida aparece na linha dela
@@ -310,25 +314,26 @@ def build_task_rows(shapes, result, rows_by_id, color_by_id, kind_by_id):
     for tick in range(result.total_ticks):
         for cpu, running in enumerate(result.timeline[tick]):
             if running is not None:
-                add_run_cell(shapes, rows_by_id, color_by_id, kind_by_id, tick, cpu, running)
+                add_run_cell(shapes, rows_by_id, info_by_id, tick, cpu, running)
         # Um servidor em várias CPUs no mesmo tick ocupa uma faixa por CPU.
         lane_by_server = {}
         for cpu, server in enumerate(result.server_timeline[tick]):
             if server is not None:
                 lane = lane_by_server.get(server[0], 0)
                 lane_by_server[server[0]] = lane + 1
-                add_server_cell(shapes, rows_by_id, color_by_id, tick, server, result.timeline[tick][cpu], lane)
+                add_server_cell(shapes, rows_by_id, info_by_id, tick, server, result.timeline[tick][cpu], lane)
 
 
 # Pinta uma célula de execução (tarefa, instância) no tick e na CPU indicados.
 # Aperiódica/esporádica: borda grossa; periódica: borda fina.
-def add_run_cell(shapes, rows_by_id, color_by_id, kind_by_id, tick, cpu, running):
+def add_run_cell(shapes, rows_by_id, info_by_id, tick, cpu, running):
     task_id = running[0]
     row = rows_by_id[task_id]
     row_y = row.instance_y(running[1])
     x = tick_x(tick)
-    hex_color = color_by_id[task_id]
-    border = 1 if kind_by_id[task_id] == "periodic" else THICK_BORDER
+    info = info_by_id[task_id]
+    hex_color = info.color
+    border = 1 if info.kind == "periodic" else THICK_BORDER
     add_rect(shapes, x, row_y + BAR_TOP, x + CELL_W, row_y + BAR_BOTTOM,
              to_css_color(hex_color), "#000000", task_id, width=border)
     label = f"P{cpu + 1}/I{running[1]}" if row.height > ROW_H else f"P{cpu + 1}"
@@ -338,15 +343,15 @@ def add_run_cell(shapes, rows_by_id, color_by_id, kind_by_id, tick, cpu, running
 
 # Pinta uma célula do servidor (na faixa "lane"): hachurado na cor dele, com o nome da
 # aperiódica atendida.
-def add_server_cell(shapes, rows_by_id, color_by_id, tick, server, job, lane):
+def add_server_cell(shapes, rows_by_id, info_by_id, tick, server, job, lane):
     task_id = server[0]
     row_y = rows_by_id[task_id].top + lane * LANE_H
     x = tick_x(tick)
     add_hatched_rect(shapes, x, row_y + BAR_TOP, x + CELL_W, row_y + BAR_BOTTOM,
-                     to_css_color(color_by_id[task_id]), task_id)
+                     to_css_color(info_by_id[task_id].color), task_id)
     if job is not None:
         # fundo branco só do tamanho do texto (cerca de 5,5 px por letra), para ler sobre as listras
-        label = task_label(job[0])
+        label = info_by_id[job[0]].display_id
         middle = row_y + (BAR_TOP + BAR_BOTTOM) / 2
         half = min(CELL_W / 2 - 2, len(label) * 2.75 + 2)
         add_rect(shapes, x + CELL_W / 2 - half, middle - 5, x + CELL_W / 2 + half, middle + 5,
@@ -372,7 +377,13 @@ def build_suspended_rows(shapes, result, rows_by_id):
 
 # Desenha as setas, X e losangos dos eventos
 def build_events(shapes, result, rows_by_id):
+    budget_events = defaultdict(dict)
     for event in result.events:
+        if event.kind in BUDGET_EVENT_COLORS:
+            # As chaves preservam a ordem de registro e evitam duas setas iguais no mesmo tick.
+            budget_events[event.task_id, event.tick][event.kind] = None
+            continue
+
         row = rows_by_id[event.task_id]
         row_y = row.instance_y(event.instance)
         x = tick_x(event.tick)
@@ -388,6 +399,14 @@ def build_events(shapes, result, rows_by_id):
             add_diamond(shapes, x + CELL_W / 2, row_y + BAR_BOTTOM + (ROW_H - BAR_BOTTOM) / 2, COLOR_DRAW)
         elif event.kind == 'remove':
             add_cross(shapes, x, row.top + row.height / 2, '#000000')
+
+    # Os eventos de orçamento valem para todo o servidor, mesmo quando há várias faixas de CPU.
+    for (task_id, tick), kinds in budget_events.items():
+        row_y = rows_by_id[task_id].top
+        x = tick_x(tick) - (len(kinds) - 1) * BUDGET_ARROW_SPACING // 2
+        for kind in kinds:
+            add_arrow_down(shapes, x, row_y + 1, row_y + BAR_TOP, BUDGET_EVENT_COLORS[kind])
+            x += BUDGET_ARROW_SPACING
 
 
 # Eixo X com o número de cada tick
@@ -410,7 +429,7 @@ def server_at(result, tick, cpu):
 # Processador sem tarefa aparece em cinza com o texto OFF (processador desligado).
 # CPU com servidor: metade de cima hachurada (servidor), metade de baixo na cor da
 # aperiódica atendida, com borda grossa.
-def build_cpu_rows(shapes, result, cpu_top, color_by_id, kind_by_id):
+def build_cpu_rows(shapes, result, cpu_top, info_by_id):
     add_text(shapes, LEFT - 10, cpu_top - 10, "Processadores", 12, "end")
 
     for cpu in range(result.max_cpus):
@@ -437,20 +456,23 @@ def build_cpu_rows(shapes, result, cpu_top, color_by_id, kind_by_id):
                 add_text(shapes, (x1 + x2) / 2, row_y + CPU_ROW_H / 2, "OFF", 10, "middle")
             elif server is not None:
                 middle = row_y + CPU_ROW_H / 2
-                add_hatched_rect(shapes, x1, row_y + 3, x2, middle, to_css_color(color_by_id[server[0]]), server[0])
+                add_hatched_rect(shapes, x1, row_y + 3, x2, middle,
+                                 to_css_color(info_by_id[server[0]].color), server[0])
                 task_id = current[0]
-                hex_color = color_by_id[task_id]
+                info = info_by_id[task_id]
+                hex_color = info.color
                 add_rect(shapes, x1, middle, x2, row_y + CPU_ROW_H - 3, to_css_color(hex_color), "#000000",
                          task_id, width=THICK_BORDER)
                 add_text(shapes, (x1 + x2) / 2, (middle + row_y + CPU_ROW_H - 3) / 2,
-                         f"{task_label(current[0])}({current[1]})", 8, "middle", text_color_for(hex_color), task_id)
+                         f"{info.display_id}({current[1]})", 8, "middle", text_color_for(hex_color), task_id)
             else:
                 task_id = current[0]
-                hex_color = color_by_id[task_id]
-                border = 1 if kind_by_id[task_id] == "periodic" else THICK_BORDER
+                info = info_by_id[task_id]
+                hex_color = info.color
+                border = 1 if info.kind == "periodic" else THICK_BORDER
                 add_rect(shapes, x1, row_y + 3, x2, row_y + CPU_ROW_H - 3, to_css_color(hex_color), "#000000",
                          task_id, width=border)
-                add_text(shapes, (x1 + x2) / 2, row_y + CPU_ROW_H / 2, f"{task_label(current[0])}({current[1]})",
+                add_text(shapes, (x1 + x2) / 2, row_y + CPU_ROW_H / 2, f"{info.display_id}({current[1]})",
                          10, "middle", text_color_for(hex_color), task_id)
             start = end
 
@@ -493,6 +515,18 @@ def sample_finish(shapes, x, y):
     add_arrow_down(shapes, x, y - 10, y + 10, COLOR_FINISH)
 
 
+def sample_budget_replenished(shapes, x, y):
+    add_arrow_down(shapes, x, y - 10, y + 10, COLOR_BUDGET_REPLENISHED)
+
+
+def sample_budget_exhausted(shapes, x, y):
+    add_arrow_down(shapes, x, y - 10, y + 10, COLOR_BUDGET_EXHAUSTED)
+
+
+def sample_budget_discarded(shapes, x, y):
+    add_arrow_down(shapes, x, y - 10, y + 10, COLOR_BUDGET_DISCARDED)
+
+
 def sample_miss(shapes, x, y):
     add_cross(shapes, x, y, COLOR_MISS)
 
@@ -530,6 +564,9 @@ LEGEND_ITEMS = [
     (sample_suspended, "Tarefa suspensa (preto pontilhado; marcador à direita = estado atual)"),
     (sample_arrival, "Chegada de uma instância da tarefa"),
     (sample_finish, "Término da execução da instância"),
+    (sample_budget_replenished, "Renovação do orçamento do servidor"),
+    (sample_budget_exhausted, "Esgotamento do orçamento do servidor"),
+    (sample_budget_discarded, "Descarte de saldo por fila vazia"),
     (sample_miss, "Perda de prazo (deadline)"),
     (sample_draw, "Sorteio no desempate (a tarefa escolhida começa a executar)"),
     (sample_off, "Processador desligado (não há tarefa para executar)"),
@@ -588,11 +625,7 @@ def build_gantt(result):
     # A tarefa de menor ID fica mais perto do eixo X (embaixo); a de maior ID fica no topo.
     rows_by_id = build_rows(result)
 
-    color_by_id = {}
-    kind_by_id = {}
-    for info in result.tasks:
-        color_by_id[info.id] = info.color
-        kind_by_id[info.id] = info.kind
+    info_by_id = {info.id: info for info in result.tasks}
 
     # Posições verticais de cada bloco do gráfico
     axis_y = TOP + sum(row.height for row in rows_by_id.values())
@@ -610,12 +643,21 @@ def build_gantt(result):
     for tick in range(result.total_ticks + 1):
         add_line(shapes, tick_x(tick), TOP, tick_x(tick), axis_y, COLOR_GRID)
 
-    build_task_rows(shapes, result, rows_by_id, color_by_id, kind_by_id)
+    build_task_rows(shapes, result, rows_by_id, info_by_id)
     build_suspended_rows(shapes, result, rows_by_id)
     build_axis(shapes, result, axis_y)
     build_events(shapes, result, rows_by_id)
-    build_cpu_rows(shapes, result, cpu_top, color_by_id, kind_by_id)
+    build_cpu_rows(shapes, result, cpu_top, info_by_id)
     next_y = build_system_events(shapes, result, system_top, axis_y, width)
     height = build_legend(shapes, next_y + 15) + 10
 
-    return shapes, width, height
+    # Reserva até um tamanho de fonte por caractere, com respiro dos dois lados do rótulo.
+    longest_id = max((len(info.display_id) for info in result.tasks), default=0)
+    extra_left = max(0, longest_id * TASK_LABEL_SIZE + 20 - LEFT)
+    if extra_left:
+        for shape in shapes:
+            shape.x1 += extra_left
+            shape.x2 += extra_left
+            shape.points = [(x + extra_left, y) for x, y in shape.points]
+
+    return shapes, width + extra_left, height

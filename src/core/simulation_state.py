@@ -42,6 +42,7 @@ class simulation_state:
         # Eventos no limite de um tick são consumidos no próximo despacho,
         # antes de executar o intervalo que começa nesse mesmo instante.
         self.reschedule_needed = False
+        self.priority_snapshot = {}
 
     # Instante atual: lê o relógio global do sistema (global_clock.py).
     # O estado não guarda um relógio próprio; o histórico de estados e o relógio andam juntos.
@@ -132,11 +133,24 @@ class simulation_state:
     def has_servers(self):
         return any(task.server_type is not None for task in self.all_tasks)
 
-    # Desliga a ligação entre a instância e a CPU em que estava.
+    # A CPU aponta para quem ganhou a vaga. O servidor registra o pedido atendido naquela CPU.
+    def assign_cpu(self, cpu, task):
+        server = self.server_of(task)
+        cpu.task_running = task if server is None else server
+        task.processor = cpu
+        if server is not None:
+            server.running_on[cpu] = task
+
+    # Libera uma execução. A mudança de estado do próprio servidor mantém as ligações dos pedidos.
     def release_cpu(self, task):
-        if task.processor is not None:
-            task.processor.task_running = None
-            task.processor = None
+        cpu = task.processor
+        if cpu is None:
+            return
+        occupant = cpu.task_running
+        if occupant.server_type is not None:
+            del occupant.running_on[cpu]
+        cpu.task_running = None
+        task.processor = None
 
     # Descarta uma instância futura cancelada: ela some do sistema sem deixar registro.
     def discard(self, task):

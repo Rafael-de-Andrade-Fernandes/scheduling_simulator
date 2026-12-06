@@ -48,6 +48,7 @@ def edit_state(state, algorithm=None, num_cpus=None, task_id=None, changes=None,
         remove_task(edited, remove_task_id)
         descriptions.append(f"tarefa {remove_task_id} removida")
 
+    migrate_requests(edited, state.has_servers())
     # Uma edição pode tirar da CPU a aperiódica de um servidor: atualiza o estado mostrado dele.
     for server in servers.servers_in(edited):
         servers.update_running_label(edited, server)
@@ -96,7 +97,7 @@ def set_num_cpus(state, value):
             state.tick, f"Processadores: {len(state.processors_list)} → {count}"))
 
     for cpu in state.processors_list[count:]:
-        task = cpu.task_running
+        task = cpu.current_job
         if task is not None:
             state.change_state(task, BOUND if state.server_of(task) is not None else READY)
     state.processors_list = state.processors_list[:count]
@@ -106,26 +107,13 @@ def set_num_cpus(state, value):
     return count
 
 
-# Diz se a edição pode mudar quem deve executar (e portanto exige chamar o algoritmo).
-# Sem ninguém esperando CPU não há alternativa a despachar nem a preemptar.
+# Uma edição aciona o escalonador quando altera CPUs, prioridades ou pedidos de um servidor.
 def edit_requires_rescheduling(before, after):
-    if not after.has_waiting_work():
-        return False
-    if before.algorithm != after.algorithm:
-        return True
-    if len(after.processors_list) > len(before.processors_list):
-        return True
-    if running_instances(before) != running_instances(after):
-        return True
-
-    # Remover só uma tarefa que já esperava não altera quem executa;
-    # incluir uma candidata ou mudar a prioridade de alguma pode alterar.
-    old_priorities = priorities(before)
-    new_priorities = priorities(after)
-    for key, value in new_priorities.items():
-        if key not in old_priorities or value != old_priorities[key]:
-            return True
-    return False
+    return (before.algorithm != after.algorithm
+            or len(before.processors_list) != len(after.processors_list)
+            or running_instances(before) != running_instances(after)
+            or priorities(before) != priorities(after)
+            or request_priorities(before) != request_priorities(after))
 
 
 # Conjunto de (tarefa, instância) que estão executando.
@@ -135,11 +123,17 @@ def running_instances(state):
 
 # Resume a prioridade de cada instância candidata segundo o algoritmo do estado.
 def priorities(state):
-    values = {}
     policy = get_algorithm(state.algorithm)
-    for task in state.tasks_in(READY) + state.tasks_in(RUNNING):
-        values[(task.id, task.instance_number)] = policy.priority_signature(task)
-    return values
+    return {(task.id, task.instance_number): policy.priority_signature(task)
+            for task in state.tasks_in(READY) + state.tasks_in(RUNNING)
+            if state.server_of(task) is None}
+
+
+# Na seleção interna, prazo absoluto e ordem de entrada desempatarão os pedidos da fila.
+def request_priorities(state):
+    return {(job.id, job.instance_number): (job.state, job.absolute_deadline, job.state_order)
+            for job in state.all_tasks
+            if job.state in (QUEUED, BOUND) or (job.state == RUNNING and state.server_of(job) is not None)}
 
 
 # ---------- Tarefas: edição de características e de estado ----------
@@ -197,7 +191,7 @@ def edit_task(state, task_id, changes, task_state):
         log_task_changes(state, task_id, task, values, changed_fields, state_changed, target)
     check_duration(siblings, values["duration"], target)
 
-    apply_values(task, siblings, values, changed_fields, arrival_changed)
+    apply_values(state, task, siblings, values, changed_fields, arrival_changed)
     if task.server_type is not None:
         adjust_server(task, changed_fields)
     info = state.info_of(task_id)
@@ -255,12 +249,22 @@ def check_duration(siblings, duration, target):
 
 # Copia os novos valores para todas as instâncias da família e recalcula seus prazos.
 # Ingressos já ocorridos e o trabalho já executado não são reescritos.
-def apply_values(task, siblings, values, changed_fields, arrival_changed):
+def apply_values(state, task, siblings, values, changed_fields, arrival_changed):
+    arrival = values["arrival"]
+    instance_number = task.instance_number
+    if 'period' in changed_fields and task.kind == PERIODIC and task.server_type is None and not arrival_changed:
+        future_numbers = [other.instance_number for other in siblings if other.state == NEW]
+        last_release = next((event for event in reversed(state.result.events)
+                             if event.kind == 'arrival' and event.task_id == task.id), None)
+        if future_numbers and last_release is not None:
+            arrival = max(state.tick, last_release.tick + values["period"])
+            instance_number = min(future_numbers)
+
     for other in siblings:
         for key in ("color", "duration", "period", "deadline", "events"):
             setattr(other, key, deepcopy(values[key]))
         if other.state == NEW and (arrival_changed or 'period' in changed_fields):
-            other.arrival = values["arrival"] + release_gap(values, task.instance_number, other.instance_number)
+            other.arrival = arrival + release_gap(values, instance_number, other.instance_number)
         other.end_period = other.arrival + other.period
         other.absolute_deadline = absolute_deadline_of(other.arrival, other.deadline)
 
@@ -346,8 +350,7 @@ def move_task(state, task, target, future):
     state.change_state(task, target)
     if target == RUNNING:
         cpu = next(cpu for cpu in state.processors_list if cpu.task_running is None)
-        task.processor = cpu
-        cpu.task_running = task
+        state.assign_cpu(cpu, task)
     elif target == FINISHED:
         state.result.events.append(Event('finish', state.tick, task.id, task.instance_number))
 
@@ -364,7 +367,8 @@ def arrival_recorded(state, task):
 
 # Inclui uma definição periódica no instante atual, sem reescrever o passado.
 def include_task(state, fields):
-    task_id = normalize_task_id(fields.get('id', ''))
+    raw_task_id = str(fields.get('id', ''))
+    task_id = normalize_task_id(raw_task_id)
     if any(key not in ('id',) + TASK_FIELDS for key in fields):
         raise ValueError("A inclusão contém um campo de tarefa desconhecido.")
     if any(info.id == task_id for info in state.result.tasks):
@@ -379,7 +383,7 @@ def include_task(state, fields):
         raise ValueError("Um servidor (BSxx, PSxx, DSxx ou SSxx) é uma tarefa periódica: o período deve ser maior que zero.")
     check_unique_color(state, values['color'], task_id)
 
-    task = TCB([str(task_id)] + [str(values[key]) for key in TASK_FIELDS[:-1]] + [repr(values['events'])])
+    task = TCB([raw_task_id] + [str(values[key]) for key in TASK_FIELDS[:-1]] + [repr(values['events'])])
     state.result.tasks.append(TaskInfo(task))
     state.result.system_events.append(SystemEvent(state.tick, f"Tarefa {task_id} incluída; ingresso {task.arrival}"))
     # A tarefa esporádica entra com uma instância para cada instante listado.
@@ -400,11 +404,18 @@ def remove_task(state, task_id):
             state.change_state(job, QUEUED)
         state.change_state(task, REMOVED)
     state.info_of(task_id).removed_tick = state.tick
-    # Sem nenhum servidor restante, as aperiódicas que esperavam na fila passam a concorrer
-    # direto com as periódicas.
-    if not state.has_servers():
-        for job in state.tasks_in(QUEUED):
-            state.change_state(job, READY)
     state.result.events.append(Event('remove', state.tick, task_id, 0))
     state.result.system_events.append(SystemEvent(
         state.tick, f"Tarefa {task_id} removida; {len(cancelled)} instância(s) cancelada(s)"))
+
+
+# Ao incluir o primeiro servidor ou remover o último, redireciona as instâncias já liberadas.
+def migrate_requests(state, had_servers):
+    if not state.has_servers():
+        for job in state.tasks_in(QUEUED):
+            state.change_state(job, READY)
+    elif not had_servers:
+        active = state.tasks_in(READY) + state.tasks_in(RUNNING)
+        for job in sorted(active, key=lambda task: (task.arrival, task.state_order)):
+            if job.kind != PERIODIC:
+                state.change_state(job, QUEUED)

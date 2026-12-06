@@ -11,7 +11,7 @@ import servers
 from schedulability import admit_tasks, check_state
 from task_fields import PERIODIC, APERIODIC
 from simulation_state import simulation_state
-from state_editor import edit_state
+from state_editor import edit_state, priorities
 from global_clock import advance_clock, set_clock, reset_clock
 from task_fields import positive_integer, validate_changes
 from simulation_result import Event, TaskInfo, SimulationResult, SIMULATION_LIMIT
@@ -91,7 +91,7 @@ def release_arrivals(state):
                 state.change_state(task, READY)
                 state.reschedule_needed = True
             else:
-                # Na fila, ela pode ganhar uma CPU livre por um servidor que já está executando.
+                # Um pedido novo pode mudar a escolha de um servidor que já está executando.
                 state.change_state(task, QUEUED)
                 state.reschedule_needed = True
             state.result.events.append(Event("arrival", state.tick, task.id, task.instance_number))
@@ -114,24 +114,27 @@ def check_deadlines(state):
             task.is_late = True
 
 
-# Passo 3: só chama o algoritmo quando houve um evento que pode mudar a decisão
-# (chegada, CPU liberada, edição). Passar o relógio, sozinho, não reescalona.
+# Passo 3: chama o algoritmo em resposta a eventos ou mudanças de prioridade,
+# inclusive quando uma reposição muda o prazo absoluto do servidor no EDF.
 def schedule_if_needed(state):
     policy = get_algorithm(state.algorithm)
     if policy.tick_event is not None and policy.tick_event(state):
         state.reschedule_needed = True
-    if state.reschedule_needed:
+    current_priorities = priorities(state)
+    priority_changed = any(key in state.priority_snapshot and state.priority_snapshot[key] != signature
+                           for key, signature in current_priorities.items())
+    state.priority_snapshot = current_priorities
+    if state.reschedule_needed or priority_changed:
         state.reschedule_needed = False
-        if state.has_waiting_work():
-            schedule(state)
+        schedule(state)
 
 
 # Escolhe as instâncias que devem executar (uma por CPU, no máximo) e aplica as trocas.
 #
 # Disputam as CPUs as tarefas comuns (periódicas e aperiódicas sem servidor no sistema) e os
 # servidores. Um servidor pode ganhar várias CPUs, uma para cada aperiódica que atende, até o
-# limite da sua capacidade (servers.parallel_limit). Quem vai para a CPU é a aperiódica; o
-# servidor só empresta a ela a sua prioridade.
+# limite da sua capacidade (servers.parallel_limit). A CPU aponta para o servidor, que
+# guarda qual pedido está executando em cada CPU.
 def schedule(state):
     state.log.append(f"A specific event triggered the scheduler in tick {state.tick}.")
     previously_running = tuple(task for task in state.tasks_in(RUNNING) if task.server_type is None)
@@ -175,11 +178,12 @@ def schedule(state):
                 regular.remove(chosen)
                 selected.append(chosen)
                 continue
-            # O servidor ganhou uma CPU: vai para ela uma aperiódica que ele já atende ou,
-            # se não houver, a da frente da fila (ordem: ver servers.aperiodic_queue).
+            # Para a vaga concedida ao servidor, compare o melhor pedido dele com a fila.
+            # O vínculo só dá preferência em caso de empate de prazo.
             slots[chosen.id] -= 1
-            if len(waiting[chosen.id]) > 0:
-                job = waiting[chosen.id].pop(0)
+            pending = waiting[chosen.id]
+            if pending and (not queue or pending[0].absolute_deadline <= queue[0].absolute_deadline):
+                job = pending.pop(0)
             else:
                 job = queue.pop(0)
                 servers.take_job(state, chosen, job)
@@ -197,11 +201,14 @@ def schedule(state):
     apply_selection(state, selected, previously_running)
 
 
-# Registra o evento "sorteio" quando o sorteio colocou uma tarefa nova para executar.
+# Registra um evento por tarefa que começou a executar após vencer um sorteio na rodada.
 def record_draws(state, selected, previously_running):
+    recorded = set()
     for winner, loser in draws:
-        if winner in selected and loser not in selected and winner not in previously_running:
+        if (winner in selected and loser not in selected
+                and winner not in previously_running and winner not in recorded):
             state.result.events.append(Event("draw", state.tick, winner.id, winner.instance_number))
+            recorded.add(winner)
 
 
 # Tira da CPU quem perdeu a vaga, coloca para executar quem ganhou e liga tarefas às CPUs.
@@ -216,9 +223,7 @@ def apply_selection(state, selected, previously_running):
     for task in selected:
         if task not in previously_running:
             state.change_state(task, RUNNING)
-    # Os servidores não ocupam CPU: só as tarefas e as aperiódicas que eles atendem.
-    on_cpus = [task for task in state.tasks_in(RUNNING) if task.server_type is None]
-    pair_cpus_tasks(on_cpus, state.processors_list)
+    pair_cpus_tasks(state, selected)
     for server in servers.servers_in(state):
         servers.update_running_label(state, server)
 
@@ -230,17 +235,17 @@ def execute_tick(state):
     tick_row = []
     server_row = []
     for cpu in state.processors_list:
-        if cpu.task_running is None:
+        task = cpu.current_job
+        if task is None:
             tick_row.append(None)
             server_row.append(None)
             state.log.append(f"Processor: {cpu.id}: No task is running at tick {state.tick} -> {state.tick + 1}.")
             continue
 
-        task = cpu.task_running
-        server = state.server_of(task)
-        if server is not None:
-            tick_row.append(execute_served_job(state, cpu, server, task))
-            server_row.append((server.id, server.instance_number))
+        occupant = cpu.task_running
+        if occupant.server_type is not None:
+            tick_row.append(execute_served_job(state, cpu, occupant, task))
+            server_row.append((occupant.id, occupant.instance_number))
             continue
         server_row.append(None)
         tick_row.append((task.id, task.instance_number))
@@ -277,8 +282,7 @@ def scale(current_state):
     if current_state.is_finished:
         return current_state
 
-    # Uma única cópia preserva os vínculos entre tarefas, filas e processadores
-    # (tarefa.processor e cpu.task_running apontam um para o outro).
+    # Uma única cópia preserva os vínculos entre tarefas, servidores e processadores.
     state = deepcopy(current_state)
     result = state.result
     # O log do novo estado começa vazio: guarda só as mensagens deste tick.
