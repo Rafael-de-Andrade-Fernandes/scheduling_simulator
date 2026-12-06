@@ -16,6 +16,7 @@ class Event:
 class TaskInfo:
     def __init__(self, task):
         self.id = task.id
+        self.display_id = task.display_id
         self.color = task.color
         self.arrival = task.arrival
         self.duration = task.duration

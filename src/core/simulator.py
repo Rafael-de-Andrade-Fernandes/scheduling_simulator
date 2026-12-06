@@ -201,11 +201,14 @@ def schedule(state):
     apply_selection(state, selected, previously_running)
 
 
-# Registra o evento "sorteio" quando o sorteio colocou uma tarefa nova para executar.
+# Registra um evento por tarefa que começou a executar após vencer um sorteio na rodada.
 def record_draws(state, selected, previously_running):
+    recorded = set()
     for winner, loser in draws:
-        if winner in selected and loser not in selected and winner not in previously_running:
+        if (winner in selected and loser not in selected
+                and winner not in previously_running and winner not in recorded):
             state.result.events.append(Event("draw", state.tick, winner.id, winner.instance_number))
+            recorded.add(winner)
 
 
 # Tira da CPU quem perdeu a vaga, coloca para executar quem ganhou e liga tarefas às CPUs.

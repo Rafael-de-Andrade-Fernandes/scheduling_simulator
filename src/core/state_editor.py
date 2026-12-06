@@ -191,7 +191,7 @@ def edit_task(state, task_id, changes, task_state):
         log_task_changes(state, task_id, task, values, changed_fields, state_changed, target)
     check_duration(siblings, values["duration"], target)
 
-    apply_values(task, siblings, values, changed_fields, arrival_changed)
+    apply_values(state, task, siblings, values, changed_fields, arrival_changed)
     if task.server_type is not None:
         adjust_server(task, changed_fields)
     info = state.info_of(task_id)
@@ -249,12 +249,22 @@ def check_duration(siblings, duration, target):
 
 # Copia os novos valores para todas as instâncias da família e recalcula seus prazos.
 # Ingressos já ocorridos e o trabalho já executado não são reescritos.
-def apply_values(task, siblings, values, changed_fields, arrival_changed):
+def apply_values(state, task, siblings, values, changed_fields, arrival_changed):
+    arrival = values["arrival"]
+    instance_number = task.instance_number
+    if 'period' in changed_fields and task.kind == PERIODIC and task.server_type is None and not arrival_changed:
+        future_numbers = [other.instance_number for other in siblings if other.state == NEW]
+        last_release = next((event for event in reversed(state.result.events)
+                             if event.kind == 'arrival' and event.task_id == task.id), None)
+        if future_numbers and last_release is not None:
+            arrival = max(state.tick, last_release.tick + values["period"])
+            instance_number = min(future_numbers)
+
     for other in siblings:
         for key in ("color", "duration", "period", "deadline", "events"):
             setattr(other, key, deepcopy(values[key]))
         if other.state == NEW and (arrival_changed or 'period' in changed_fields):
-            other.arrival = values["arrival"] + release_gap(values, task.instance_number, other.instance_number)
+            other.arrival = arrival + release_gap(values, instance_number, other.instance_number)
         other.end_period = other.arrival + other.period
         other.absolute_deadline = absolute_deadline_of(other.arrival, other.deadline)
 
@@ -357,7 +367,8 @@ def arrival_recorded(state, task):
 
 # Inclui uma definição periódica no instante atual, sem reescrever o passado.
 def include_task(state, fields):
-    task_id = normalize_task_id(fields.get('id', ''))
+    raw_task_id = str(fields.get('id', ''))
+    task_id = normalize_task_id(raw_task_id)
     if any(key not in ('id',) + TASK_FIELDS for key in fields):
         raise ValueError("A inclusão contém um campo de tarefa desconhecido.")
     if any(info.id == task_id for info in state.result.tasks):
@@ -372,7 +383,7 @@ def include_task(state, fields):
         raise ValueError("Um servidor (BSxx, PSxx, DSxx ou SSxx) é uma tarefa periódica: o período deve ser maior que zero.")
     check_unique_color(state, values['color'], task_id)
 
-    task = TCB([str(task_id)] + [str(values[key]) for key in TASK_FIELDS[:-1]] + [repr(values['events'])])
+    task = TCB([raw_task_id] + [str(values[key]) for key in TASK_FIELDS[:-1]] + [repr(values['events'])])
     state.result.tasks.append(TaskInfo(task))
     state.result.system_events.append(SystemEvent(state.tick, f"Tarefa {task_id} incluída; ingresso {task.arrival}"))
     # A tarefa esporádica entra com uma instância para cada instante listado.

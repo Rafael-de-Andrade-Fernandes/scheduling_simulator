@@ -23,7 +23,8 @@ class TCB:
         fields = [field.strip() for field in task_line]
 
         # 2. Atribuição dos campos base (equivalente aos membros de uma struct em C)
-        self.id = normalize_task_id(fields[0])
+        self.display_id = fields[0]
+        self.id = normalize_task_id(self.display_id)
         self.color = fields[1]
         self.arrival = int(fields[2])
         self.duration = int(fields[3])
@@ -106,6 +107,7 @@ class TCB:
 
         # Copia características estáticas do descritor de tarefa
         next_instance.id = self.id
+        next_instance.display_id = self.display_id
         next_instance.color = self.color
         next_instance.duration = self.duration
         next_instance.period = self.period
